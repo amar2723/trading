@@ -478,6 +478,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     elif action == "SELL" and macro_snap.concordance_score >= 0.25:
         min_exp_R = 0.40  # DXY/Yields tailwind supporting Gold (opposing short)
 
+    cand_rr = (abs(tp1 - entry) / max(risk_dist, 0.50)) if (action != "HOLD" and risk_dist > 0) else 1.5
     ml_verdict = meta_filter.evaluate_candidate(
         candidate_action=action,
         strategy_name=active_strategy,
@@ -486,6 +487,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         h1_dist_ema50=h1_dist_ema50,
         risk_usd=max(1.0, risk_dist * 1.0),
         min_expected_R=min_exp_R,
+        reward_to_risk=cand_rr,
     )
     if action != "HOLD":
         confidence = round(ml_verdict.predicted_win_prob * 100, 1)
@@ -515,6 +517,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             p_min_exp_R = 0.40
         elif chosen_sig.action == "SELL" and macro_snap.concordance_score >= 0.25:
             p_min_exp_R = 0.40
+        p_rr = abs(chosen_sig.tp1 - chosen_sig.entry) / max(p_risk_dist, 0.50)
         p_ml = meta_filter.evaluate_candidate(
             candidate_action=chosen_sig.action,
             strategy_name=chosen_sig.strategy_name,
@@ -523,6 +526,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             h1_dist_ema50=h1_dist_ema50,
             risk_usd=max(1.0, p_risk_dist * 1.0),
             min_expected_R=p_min_exp_R,
+            reward_to_risk=p_rr,
         )
         p_quote = broker.get_symbol_quote(current_price)
         p_risk = risk_governor.review_trade(

@@ -35,10 +35,14 @@ FEATURE_COLUMNS = [
     "side_code",
     "is_pullback",
     "is_donchian",
+    "is_liquidity_sweep",
     "htf_trend_bias",
     "h1_dist_ema50",
     "dist_ema_20",
     "dist_ema_50",
+    "dist_vwap_atr",
+    "sweep_wick_ratio",
+    "efficiency_ratio",
     "rsi",
     "atr_pct",
     "buyer_pct",
@@ -154,10 +158,28 @@ def compute_indicator_dataframe(
         df["h1_dist_ema50"] = (df["close"] - h1_trend) / h1_trend * 100.0
         df["h1_source"] = "M5_PROXY_240_EMA"
 
-    # Percentage distances & Session flags
+    # Percentage distances & Microstructure / Regime features
     df["dist_ema_20"] = (df["close"] - df["ema_20"]) / df["ema_20"] * 100.0
     df["dist_ema_50"] = (df["close"] - df["ema_50"]) / df["ema_50"] * 100.0
     df["atr_pct"] = (df["atr"] / df["close"]) * 100.0
+
+    # Causal rolling 288-bar (24h) VWAP & ATR-normalized distance
+    tp = (df["high"] + df["low"] + df["close"]) / 3.0
+    vol_s = df[vol_col].astype(float).clip(lower=1.0) if vol_col else pd.Series(1.0, index=df.index)
+    rolling_vwap = (tp * vol_s).rolling(288, min_periods=1).sum() / vol_s.rolling(288, min_periods=1).sum()
+    safe_atr = df["atr"].replace(0.0, np.nan).fillna(3.50)
+    df["dist_vwap_atr"] = ((df["close"] - rolling_vwap) / safe_atr).fillna(0.0)
+
+    # Candle rejection wick ratio (max upper/lower wick divided by total bar range)
+    bar_range = (df["high"] - df["low"]).replace(0.0, np.nan)
+    upper_wick = df["high"] - np.maximum(df["open"], df["close"])
+    lower_wick = np.minimum(df["open"], df["close"]) - df["low"]
+    df["sweep_wick_ratio"] = (np.maximum(upper_wick, lower_wick) / bar_range).fillna(0.0).clip(0.0, 1.0)
+
+    # Kaufman 14-bar Efficiency Ratio (0 = pure chop, 1 = pure trend)
+    net_move = (df["close"] - df["close"].shift(14)).abs()
+    sum_moves = df["close"].diff().abs().rolling(14, min_periods=1).sum().replace(0.0, np.nan)
+    df["efficiency_ratio"] = (net_move / sum_moves).fillna(0.5).clip(0.0, 1.0)
 
     hours = df["timestamp"].dt.hour
     df["is_prime_session"] = np.where((hours.between(7, 10)) | (hours.between(12, 16)), 1, 0)
@@ -176,17 +198,23 @@ def extract_features_from_row(
     for a single candidate signal row.
     """
     side_code = 1 if action == "BUY" else (-1 if action == "SELL" else 0)
-    is_pullback = 1 if "PULLBACK" in strategy_name.upper() else 0
-    is_donchian = 1 if "DONCHIAN" in strategy_name.upper() else 0
+    sname = strategy_name.upper()
+    is_pullback = 1 if "PULLBACK" in sname else 0
+    is_donchian = 1 if "DONCHIAN" in sname else 0
+    is_liquidity_sweep = 1 if "SWEEP" in sname else 0
 
     feat_dict = {
         "side_code": float(side_code),
         "is_pullback": float(is_pullback),
         "is_donchian": float(is_donchian),
+        "is_liquidity_sweep": float(is_liquidity_sweep),
         "htf_trend_bias": float(row.get("h1_trend_bias", 1)),
         "h1_dist_ema50": float(row.get("h1_dist_ema50", 0.0)),
         "dist_ema_20": float(row.get("dist_ema_20", 0.0)),
         "dist_ema_50": float(row.get("dist_ema_50", 0.0)),
+        "dist_vwap_atr": float(row.get("dist_vwap_atr", 0.0)),
+        "sweep_wick_ratio": float(row.get("sweep_wick_ratio", 0.0)),
+        "efficiency_ratio": float(row.get("efficiency_ratio", 0.5)),
         "rsi": float(row.get("rsi", 50.0)),
         "atr_pct": float(row.get("atr_pct", 0.15)),
         "buyer_pct": float(row.get("buyer_pct", 50.0)),

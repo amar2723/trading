@@ -75,12 +75,21 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
     h1_bias_arr = df["h1_trend_bias"].values
     donch_h_arr = df["donch_h20"].values
     donch_l_arr = df["donch_l20"].values
+    high_arr = df["high"].astype(float).values
+    low_arr = df["low"].astype(float).values
+    roll_h48 = df["high"].rolling(48).max().shift(1).values
+    roll_l48 = df["low"].rolling(48).min().shift(1).values
+    dist_vwap_atr_arr = df["dist_vwap_atr"].values
+    wick_ratio_arr = df["sweep_wick_ratio"].values
+    eff_ratio_arr = df["efficiency_ratio"].values
 
     candidates = []
 
     for i in range(50, n - 26):
         c_close = close_arr[i]
         c_open = open_arr[i]
+        c_high = high_arr[i]
+        c_low = low_arr[i]
         c_atr = atr_arr[i] if not np.isnan(atr_arr[i]) else 3.50
         e20 = ema20_arr[i]
         e50 = ema50_arr[i]
@@ -88,6 +97,8 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
         h1_bias = h1_bias_arr[i]
         donch_h = donch_h_arr[i]
         donch_l = donch_l_arr[i]
+        rh48 = roll_h48[i]
+        rl48 = roll_l48[i]
 
         risk_dist = max(c_atr * 1.5, 4.50)
 
@@ -96,13 +107,23 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
 
         min_ema = min(e20, e50)
         max_ema = max(e20, e50)
+        bar_rng = max(c_high - c_low, 0.01)
+        u_wick = c_high - max(c_open, c_close)
+        l_wick = min(c_open, c_close) - c_low
 
-        # 1. H1 Trend + M5 Pullback
-        if h1_bias == 1 and (min_ema - 1.5 <= c_close <= max_ema + 1.0) and (38.0 <= rsi_val <= 62.0) and (c_close >= c_open):
+        # 1. Liquidity Sweep Reversal (48-bar high/low sweep & close back inside range)
+        if not np.isnan(rh48) and c_high > rh48 and c_close < rh48 and (u_wick >= 0.30 * bar_rng or c_close < c_open):
+            action, strat_name = "SELL", "LIQUIDITY_SWEEP"
+            risk_dist = round(min(max(c_high - c_close + 0.50, 3.50), 8.50), 2)
+        elif not np.isnan(rl48) and c_low < rl48 and c_close > rl48 and (l_wick >= 0.30 * bar_rng or c_close > c_open):
+            action, strat_name = "BUY", "LIQUIDITY_SWEEP"
+            risk_dist = round(min(max(c_close - c_low + 0.50, 3.50), 8.50), 2)
+        # 2. H1 Trend + M5 Pullback
+        elif h1_bias == 1 and (min_ema - 1.5 <= c_close <= max_ema + 1.0) and (38.0 <= rsi_val <= 62.0) and (c_close >= c_open):
             action, strat_name = "BUY", "H1_PULLBACK"
         elif h1_bias == -1 and (min_ema - 1.0 <= c_close <= max_ema + 1.5) and (38.0 <= rsi_val <= 62.0) and (c_close <= c_open):
             action, strat_name = "SELL", "H1_PULLBACK"
-        # 2. Donchian Breakout
+        # 3. Donchian Breakout
         elif (c_close > donch_h) and h1_bias == 1 and (rsi_val <= 68.0):
             action, strat_name = "BUY", "DONCHIAN"
         elif (c_close < donch_l) and h1_bias == -1 and (rsi_val >= 32.0):
@@ -116,16 +137,17 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
         bar_open_fill = float(open_arr[fill_bar_idx])
         signal_time = pd.Timestamp(time_arr[i])
         entry_time = pd.Timestamp(time_arr[fill_bar_idx])
+        tp_mult = 2.0 if strat_name == "LIQUIDITY_SWEEP" else 1.5
 
         if action == "BUY":
             entry_p = round(bar_open_fill + (BENCHMARK_SPREAD_USD / 2.0) + BENCHMARK_SLIPPAGE_USD, 2)
             sl_p = round(entry_p - risk_dist, 2)
-            tp1_p = round(entry_p + (risk_dist * 1.5), 2)
+            tp1_p = round(entry_p + (risk_dist * tp_mult), 2)
             be_trig_p = round(entry_p + max(risk_dist * 0.75, 3.50), 2)
         else:
             entry_p = round(bar_open_fill - (BENCHMARK_SPREAD_USD / 2.0) - BENCHMARK_SLIPPAGE_USD, 2)
             sl_p = round(entry_p + risk_dist, 2)
-            tp1_p = round(entry_p - (risk_dist * 1.5), 2)
+            tp1_p = round(entry_p - (risk_dist * tp_mult), 2)
             be_trig_p = round(entry_p - max(risk_dist * 0.75, 3.50), 2)
 
         risk_dist = abs(entry_p - sl_p)
@@ -220,10 +242,14 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
             "side_code": 1.0 if action == "BUY" else -1.0,
             "is_pullback": 1.0 if "PULLBACK" in strat_name else 0.0,
             "is_donchian": 1.0 if "DONCHIAN" in strat_name else 0.0,
+            "is_liquidity_sweep": 1.0 if "SWEEP" in strat_name else 0.0,
             "htf_trend_bias": float(df["h1_trend_bias"].iloc[i]),
             "h1_dist_ema50": float(df["h1_dist_ema50"].iloc[i]),
             "dist_ema_20": float((df["close"].iloc[i] - df["ema_20"].iloc[i]) / df["ema_20"].iloc[i] * 100.0),
             "dist_ema_50": float((df["close"].iloc[i] - df["ema_50"].iloc[i]) / df["ema_50"].iloc[i] * 100.0),
+            "dist_vwap_atr": float(dist_vwap_atr_arr[i]),
+            "sweep_wick_ratio": float(wick_ratio_arr[i]),
+            "efficiency_ratio": float(eff_ratio_arr[i]),
             "rsi": float(df["rsi"].iloc[i]),
             "atr_pct": float(df["atr"].iloc[i] / df["close"].iloc[i] * 100.0),
             "buyer_pct": float(df["buyer_pct"].iloc[i]),

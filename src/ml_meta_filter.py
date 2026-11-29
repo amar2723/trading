@@ -62,6 +62,7 @@ class MLMetaFilter:
         h1_dist_ema50: float | None = None,
         risk_usd: float = 4.50,
         min_expected_R: float = 0.15,
+        reward_to_risk: float = 1.5,
     ) -> FilterDecision:
         if candidate_action == "HOLD":
             return FilterDecision(
@@ -161,7 +162,8 @@ class MLMetaFilter:
 
         # Realistic Expected return with spread & slippage drag ($0.35 round-trip cost)
         cost_drag_R = 0.35 / max(1.0, risk_usd)
-        expected_R = round((win_prob * 1.5) - ((1.0 - win_prob) * 1.0) - cost_drag_R, 3)
+        payoff_R = max(1.0, float(reward_to_risk))
+        expected_R = round((win_prob * payoff_R) - ((1.0 - win_prob) * 1.0) - cost_drag_R, 3)
         confidence_pct = round(win_prob * 100, 1)
 
         # Gate: Approve ONLY if positive expectancy hurdle is cleared

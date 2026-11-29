@@ -414,12 +414,19 @@ class LiquiditySweepReversalStrategy:
         fair_value = watchlist.get("fair_value_targets", {})
         session_vwap = fair_value.get("session_vwap") or current_price
 
+        last_open = float(df_m5["open"].iloc[-1])
+        last_high = float(df_m5["high"].iloc[-1])
+        last_low = float(df_m5["low"].iloc[-1])
+        bar_range = max(last_high - last_low, 0.01)
+        upper_wick = last_high - max(last_open, current_price)
+        lower_wick = min(last_open, current_price) - last_low
+
         # Case A: Bearish Sweep (Buy-Side Liquidity Swept and Rejected -> Enter SHORT)
-        if latest_rejection.sweep_type == "BEARISH_SWEEP":
+        if latest_rejection.sweep_type == "BEARISH_SWEEP" and (upper_wick >= 0.30 * bar_range or current_price < last_open):
             entry = round(current_price, 2)
             sweep_high = latest_rejection.breach_price
-            raw_risk = max(sweep_high - entry + 0.50, 4.00)
-            risk_dist = round(min(raw_risk, 10.00), 2)
+            raw_risk = max(sweep_high - entry + 0.50, 3.50)
+            risk_dist = round(min(raw_risk, 8.50), 2)
             sl = round(entry + risk_dist, 2)
 
             tp1_target = session_vwap if (session_vwap < entry - (risk_dist * 1.2)) else (entry - (risk_dist * 1.5))
@@ -440,11 +447,11 @@ class LiquiditySweepReversalStrategy:
             )
 
         # Case B: Bullish Sweep (Sell-Side Liquidity Swept and Rejected -> Enter LONG)
-        elif latest_rejection.sweep_type == "BULLISH_SWEEP":
+        elif latest_rejection.sweep_type == "BULLISH_SWEEP" and (lower_wick >= 0.30 * bar_range or current_price > last_open):
             entry = round(current_price, 2)
             sweep_low = latest_rejection.breach_price
-            raw_risk = max(entry - sweep_low + 0.50, 4.00)
-            risk_dist = round(min(raw_risk, 10.00), 2)
+            raw_risk = max(entry - sweep_low + 0.50, 3.50)
+            risk_dist = round(min(raw_risk, 8.50), 2)
             sl = round(entry - risk_dist, 2)
 
             tp1_target = session_vwap if (session_vwap > entry + (risk_dist * 1.2)) else (entry + (risk_dist * 1.5))
