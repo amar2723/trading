@@ -4,7 +4,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
+try:
+    import plotly.graph_objects as go
+except ImportError:  # Optional visualization dependency (not needed for headless live trader)
+    go = None
 
 from src.pattern_detection.bos import detect_bos
 from src.pattern_detection.fvg import detect_fvg
@@ -92,8 +95,10 @@ def save_patterns(df: pd.DataFrame, output_path: str | Path) -> Path:
     return path
 
 
-def plot_patterns(df: pd.DataFrame) -> go.Figure:
+def plot_patterns(df: pd.DataFrame):
     """Create an interactive Plotly chart with SMC pattern markers."""
+    if go is None:
+        raise ImportError("plotly is required for plot_patterns(). Install plotly to render charts.")
     time_col = "timestamp" if "timestamp" in df.columns else "time"
     fig = go.Figure(
         data=[
