@@ -478,3 +478,176 @@ class LiquiditySweepReversalStrategy:
             rationale="No actionable post-sweep structure detected.", bar_time=bar_time
         )
 
+
+class TrendFollowingStrategy:
+    """
+    Family 1: Systematic Time-Series Momentum / CTA Trend-Following.
+    Uses 50/200 EMA crossover/alignment + volatility floor (atr_pct >= 0.08%)
+    with 2.5x ATR volatility-scaled stop-loss and 2.0R / 3.5R trend targets.
+    """
+    name = "TREND_FOLLOWING_CTA"
+
+    @classmethod
+    def evaluate(cls, df: pd.DataFrame, df_h1: pd.DataFrame | None = None) -> CandidateSignal:
+        close = df["close"].astype(float).values
+        high = df["high"].astype(float).values
+        low = df["low"].astype(float).values
+        current_price = float(close[-1])
+        bar_time = str(df["timestamp"].iloc[-1])
+
+        if len(close) < 55:
+            return CandidateSignal(
+                strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+                tp1=current_price, tp2=current_price, be_trigger=current_price,
+                risk_reward="1:1", risk_pips=0.0, confidence=0.0,
+                rationale="Insufficient bars for 50/200 EMA trend evaluation.", bar_time=bar_time,
+            )
+
+        ema50 = float(df["ema_50"].iloc[-1]) if "ema_50" in df.columns else float(pd.Series(close).ewm(span=50).mean().iloc[-1])
+        ema200 = float(df["ema_200"].iloc[-1]) if "ema_200" in df.columns else float(pd.Series(close).ewm(span=200).mean().iloc[-1])
+        prev_ema50 = float(df["ema_50"].iloc[-2]) if "ema_50" in df.columns else float(pd.Series(close).ewm(span=50).mean().iloc[-2])
+        prev_ema200 = float(df["ema_200"].iloc[-2]) if "ema_200" in df.columns else float(pd.Series(close).ewm(span=200).mean().iloc[-2])
+
+        tr = np.maximum(high - low, np.maximum(np.abs(high - np.roll(close, 1)), np.abs(low - np.roll(close, 1))))
+        atr = float(df["atr"].iloc[-1]) if "atr" in df.columns else float(pd.Series(tr).rolling(14).mean().iloc[-1])
+        atr = max(atr, 1.0)
+        atr_pct = (atr / max(current_price, 1.0)) * 100.0
+
+        # Volatility filter: skip ultra-dead chop
+        if atr_pct < 0.08:
+            return CandidateSignal(
+                strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+                tp1=current_price, tp2=current_price, be_trigger=current_price,
+                risk_reward="1:1", risk_pips=0.0, confidence=40.0,
+                rationale=f"Volatility below CTA threshold (ATR% {atr_pct:.3f}% < 0.08%).", bar_time=bar_time,
+            )
+
+        # Momentum alignment + fresh crossover or H1 momentum confirmation
+        cross_up = (prev_ema50 <= prev_ema200) and (ema50 > ema200)
+        cross_dn = (prev_ema50 >= prev_ema200) and (ema50 < ema200)
+        mom_12 = current_price - float(close[-13])
+        risk_dist = round(max(atr * 2.5, 5.00), 2)
+
+        if (cross_up or (ema50 > ema200 and current_price > ema50 and mom_12 > atr * 0.5)) and float(close[-1]) > float(df["open"].iloc[-1]):
+            entry = round(current_price, 2)
+            sl = round(entry - risk_dist, 2)
+            tp1 = round(entry + (risk_dist * 2.0), 2)
+            tp2 = round(entry + (risk_dist * 3.5), 2)
+            be_trig = round(entry + risk_dist, 2)
+            return CandidateSignal(
+                strategy_name=cls.name, action="BUY", entry=entry, sl=sl, tp1=tp1, tp2=tp2,
+                be_trigger=be_trig, risk_reward="1 : 2.0", risk_pips=round(risk_dist * 10.0, 1),
+                confidence=76.0,
+                rationale=f"CTA Trend BUY: EMA50 ({ema50:.2f}) > EMA200 ({ema200:.2f}), 12-bar mom +{mom_12:.2f}, 2.5x ATR stop.",
+                bar_time=bar_time,
+            )
+
+        if (cross_dn or (ema50 < ema200 and current_price < ema50 and mom_12 < -atr * 0.5)) and float(close[-1]) < float(df["open"].iloc[-1]):
+            entry = round(current_price, 2)
+            sl = round(entry + risk_dist, 2)
+            tp1 = round(entry - (risk_dist * 2.0), 2)
+            tp2 = round(entry - (risk_dist * 3.5), 2)
+            be_trig = round(entry - risk_dist, 2)
+            return CandidateSignal(
+                strategy_name=cls.name, action="SELL", entry=entry, sl=sl, tp1=tp1, tp2=tp2,
+                be_trigger=be_trig, risk_reward="1 : 2.0", risk_pips=round(risk_dist * 10.0, 1),
+                confidence=76.0,
+                rationale=f"CTA Trend SELL: EMA50 ({ema50:.2f}) < EMA200 ({ema200:.2f}), 12-bar mom {mom_12:.2f}, 2.5x ATR stop.",
+                bar_time=bar_time,
+            )
+
+        return CandidateSignal(
+            strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+            tp1=current_price, tp2=current_price, be_trigger=current_price,
+            risk_reward="1:1", risk_pips=0.0, confidence=50.0,
+            rationale="CTA Trend neutral / awaiting EMA50-200 alignment.", bar_time=bar_time,
+        )
+
+
+class VWAPReversionStrategy:
+    """
+    Family 3: Intraday Microstructure (Bhatti 2026 VWAP + 200-EMA + 50-EMA Pullback + 40% Wick).
+    Enters on 50-EMA pullback rejection aligned with Session VWAP and 200-EMA trend.
+    """
+    name = "VWAP_EMA_PULLBACK"
+
+    @classmethod
+    def evaluate(cls, df_m5: pd.DataFrame, df_h1: pd.DataFrame | None = None) -> CandidateSignal:
+        close = df_m5["close"].astype(float).values
+        open_p = df_m5["open"].astype(float).values
+        high = df_m5["high"].astype(float).values
+        low = df_m5["low"].astype(float).values
+        current_price = float(close[-1])
+        bar_time = str(df_m5["timestamp"].iloc[-1])
+
+        if len(close) < 55:
+            return CandidateSignal(
+                strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+                tp1=current_price, tp2=current_price, be_trigger=current_price,
+                risk_reward="1:1", risk_pips=0.0, confidence=0.0,
+                rationale="Insufficient bars for VWAP/200-EMA evaluation.", bar_time=bar_time,
+            )
+
+        ema50 = float(df_m5["ema_50"].iloc[-1]) if "ema_50" in df_m5.columns else float(pd.Series(close).ewm(span=50).mean().iloc[-1])
+        ema200 = float(df_m5["ema_200"].iloc[-1]) if "ema_200" in df_m5.columns else float(pd.Series(close).ewm(span=200).mean().iloc[-1])
+        if "session_vwap" in df_m5.columns:
+            vwap = float(df_m5["session_vwap"].iloc[-1])
+        else:
+            tp = (df_m5["high"].astype(float) + df_m5["low"].astype(float) + df_m5["close"].astype(float)) / 3.0
+            vwap = float(tp.rolling(288, min_periods=1).mean().iloc[-1])
+
+        tr = np.maximum(high - low, np.maximum(np.abs(high - np.roll(close, 1)), np.abs(low - np.roll(close, 1))))
+        atr = float(df_m5["atr"].iloc[-1]) if "atr" in df_m5.columns else float(pd.Series(tr).rolling(14).mean().iloc[-1])
+        atr = max(atr, 1.0)
+
+        c_open = float(open_p[-1])
+        c_high = float(high[-1])
+        c_low = float(low[-1])
+        bar_range = max(c_high - c_low, 0.01)
+        upper_wick = c_high - max(c_open, current_price)
+        lower_wick = min(c_open, current_price) - c_low
+
+        # Pullback touch of 50-EMA (candle range touches or comes within 0.5 ATR of ema50)
+        touched_ema50 = (c_low - 0.5 * atr <= ema50 <= c_high + 0.5 * atr)
+
+        # Bullish VWAP + 200-EMA setup with >= 40% lower rejection wick
+        if current_price > vwap and current_price > ema200 and touched_ema50 and (lower_wick >= 0.40 * bar_range) and (current_price > c_open):
+            entry = round(current_price, 2)
+            raw_risk = max(entry - c_low + 0.50, 3.50)
+            risk_dist = round(min(raw_risk, 8.50), 2)
+            sl = round(entry - risk_dist, 2)
+            tp1 = round(entry + (risk_dist * 1.8), 2)
+            tp2 = round(entry + (risk_dist * 2.8), 2)
+            be_trig = round(entry + risk_dist, 2)
+            return CandidateSignal(
+                strategy_name=cls.name, action="BUY", entry=entry, sl=sl, tp1=tp1, tp2=tp2,
+                be_trigger=be_trig, risk_reward="1 : 1.8", risk_pips=round(risk_dist * 10.0, 1),
+                confidence=74.0,
+                rationale=f"VWAP+200EMA Bull Pullback: Price > VWAP ({vwap:.2f}) & EMA200 ({ema200:.2f}), touched EMA50 ({ema50:.2f}) with {lower_wick/bar_range*100:.0f}% wick.",
+                bar_time=bar_time,
+            )
+
+        # Bearish VWAP + 200-EMA setup with >= 40% upper rejection wick
+        if current_price < vwap and current_price < ema200 and touched_ema50 and (upper_wick >= 0.40 * bar_range) and (current_price < c_open):
+            entry = round(current_price, 2)
+            raw_risk = max(c_high - entry + 0.50, 3.50)
+            risk_dist = round(min(raw_risk, 8.50), 2)
+            sl = round(entry + risk_dist, 2)
+            tp1 = round(entry - (risk_dist * 1.8), 2)
+            tp2 = round(entry - (risk_dist * 2.8), 2)
+            be_trig = round(entry - risk_dist, 2)
+            return CandidateSignal(
+                strategy_name=cls.name, action="SELL", entry=entry, sl=sl, tp1=tp1, tp2=tp2,
+                be_trigger=be_trig, risk_reward="1 : 1.8", risk_pips=round(risk_dist * 10.0, 1),
+                confidence=74.0,
+                rationale=f"VWAP+200EMA Bear Pullback: Price < VWAP ({vwap:.2f}) & EMA200 ({ema200:.2f}), touched EMA50 ({ema50:.2f}) with {upper_wick/bar_range*100:.0f}% wick.",
+                bar_time=bar_time,
+            )
+
+        return CandidateSignal(
+            strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+            tp1=current_price, tp2=current_price, be_trigger=current_price,
+            risk_reward="1:1", risk_pips=0.0, confidence=50.0,
+            rationale="No VWAP/50-EMA rejection wick confirmed.", bar_time=bar_time,
+        )
+

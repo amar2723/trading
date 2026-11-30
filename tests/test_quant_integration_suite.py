@@ -716,3 +716,35 @@ def test_spread_quote_property_aliases():
     assert q["spread_price_usd"] == 0.42
     assert q["spread_pips"] == 4.2
     assert q["spread_points"] == 42.0
+
+
+def test_trend_following_and_vwap_reversion_strategies():
+    from src.strategies.benchmark_strategies import TrendFollowingStrategy, VWAPReversionStrategy
+
+    n = 220
+    dates = pd.date_range("2026-11-01 00:00:00", periods=n, freq="1h")
+    # Clear steady uptrend with healthy volatility
+    base = np.linspace(3500.0, 3620.0, n)
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": base - 1.5,
+        "high": base + 3.0,
+        "low": base - 3.0,
+        "close": base + 1.0,
+        "tick_volume": [200.0] * n,
+    })
+    df_proc = compute_indicator_dataframe(df)
+    sig_tf = TrendFollowingStrategy.evaluate(df_proc)
+    assert sig_tf.action == "BUY"
+    assert sig_tf.sl < sig_tf.entry < sig_tf.tp1 < sig_tf.tp2
+
+    # Construct VWAP + 200-EMA bullish pullback touching 50-EMA with >=40% lower rejection wick
+    df_vwap = df_proc.copy()
+    e50_last = float(df_vwap["ema_50"].iloc[-1])
+    df_vwap.loc[df_vwap.index[-1], "low"] = e50_last - 4.0
+    df_vwap.loc[df_vwap.index[-1], "open"] = e50_last + 1.0
+    df_vwap.loc[df_vwap.index[-1], "close"] = e50_last + 2.5
+    df_vwap.loc[df_vwap.index[-1], "high"] = e50_last + 3.0
+    sig_vwap = VWAPReversionStrategy.evaluate(df_vwap)
+    assert sig_vwap.action == "BUY"
+    assert sig_vwap.sl < sig_vwap.entry < sig_vwap.tp1 < sig_vwap.tp2

@@ -71,6 +71,7 @@ def compute_indicator_dataframe(
     # Base M5 Indicators
     df["ema_20"] = df["close"].ewm(span=20).mean()
     df["ema_50"] = df["close"].ewm(span=50).mean()
+    df["ema_200"] = df["close"].ewm(span=200).mean()
     df["donch_h20"] = df["high"].rolling(20).max().shift(1)
     df["donch_l20"] = df["low"].rolling(20).min().shift(1)
 
@@ -167,6 +168,7 @@ def compute_indicator_dataframe(
     tp = (df["high"] + df["low"] + df["close"]) / 3.0
     vol_s = df[vol_col].astype(float).clip(lower=1.0) if vol_col else pd.Series(1.0, index=df.index)
     rolling_vwap = (tp * vol_s).rolling(288, min_periods=1).sum() / vol_s.rolling(288, min_periods=1).sum()
+    df["session_vwap"] = rolling_vwap
     safe_atr = df["atr"].replace(0.0, np.nan).fillna(3.50)
     df["dist_vwap_atr"] = ((df["close"] - rolling_vwap) / safe_atr).fillna(0.0)
 
