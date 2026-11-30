@@ -126,7 +126,7 @@ def run_telegram_vip_bot():
                     send_msg(base_url, chat_id, reply, reply_markup=get_institutional_keyboard())
                     send_msg(base_url, chat_id, format_card(setup, "LIVE MARKET SETUP"), reply_markup=get_institutional_keyboard())
 
-                elif any(cmd.startswith(c) for c in ["/signal", "/trade", "/next", "/entry"]):
+                elif any(cmd.startswith(c) for c in ["/prediction", "/predict", "/signal", "/trade", "/next", "/entry"]):
                     reply = format_card(setup, "INSTANT MASTER SETUP")
                     send_msg(base_url, chat_id, reply, reply_markup=get_institutional_keyboard())
 

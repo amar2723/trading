@@ -1131,7 +1131,7 @@ def run_24_7_service():
                                 )
                                 robust_send_telegram(token, u_chat, end_ack, reply_markup=get_institutional_keyboard())
 
-                            elif any(text.startswith(c) for c in ["/trade", "/signal", "/next", "/entry"]):
+                            elif any(text.startswith(c) for c in ["/prediction", "/predict", "/trade", "/signal", "/next", "/entry"]):
                                 df = get_fast_m5()
                                 setup = analyze_with_6_master_upgrades(df, mgr)
                                 robust_send_telegram(token, u_chat, format_card(setup, "INSTANT MASTER SETUP"), reply_markup=get_institutional_keyboard())
