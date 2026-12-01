@@ -13,6 +13,7 @@ Supports:
 
 import csv
 import logging
+import math
 import os
 import threading
 import time
@@ -119,6 +120,7 @@ class BrokerPosition:
     pnl_pips: float = 0.0
     pnl_R: float = 0.0
     execution_type: Literal["PAPER_SIMULATION", "BROKER_DEMO_MT5"] = "PAPER_SIMULATION"
+    tp1_hit: bool = False
 
 
 class OctaBrokerAdapter:
@@ -132,6 +134,7 @@ class OctaBrokerAdapter:
         mode: Literal["AUTO", "MT5", "SHADOW_DEMO"] = "AUTO",
         csv_file: Path | str | None = None,
         ledger_file: Path | str | None = None,
+        partial_tp1: bool = False,
     ):
         self.symbol = symbol
         self.initial_demo_equity = float(initial_demo_equity)
@@ -140,6 +143,7 @@ class OctaBrokerAdapter:
         self.lot_step = lot_step
         self.min_lot = min_lot
         self.mode = mode
+        self.partial_tp1 = partial_tp1
         self.is_mt5_live = False
         self.open_positions: dict[str, BrokerPosition] = {}
         self.closed_positions: list[BrokerPosition] = []
@@ -594,6 +598,21 @@ class OctaBrokerAdapter:
             logger.info("[PAPER_SIMULATION] SHADOW PAPER FILL: %s %s %.2f lots @ %.2f (SL: %.2f, TP1: %.2f)", ticket, side, pos.lots, fill_price, sl, tp1)
             return pos
 
+    def _record_ledger_pnl(self, event_id: str, event_type: str, pnl_usd: float, new_equity: float, note: str, ts_str: str | None = None) -> None:
+        """Persist a realized PnL transaction atomically to the durable ledger before mutating in-memory equity."""
+        if event_id in self.seen_event_ids:
+            return
+        ts_val = ts_str or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with open(self.ledger_file, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow([ts_val, event_id, event_type, f"{pnl_usd:.2f}", f"{new_equity:.2f}", note])
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        self.seen_event_ids.add(event_id)
+
     def on_tick(self, high: float, low: float, close: float) -> list[str]:
         """Evaluates open positions tick-by-tick against real High and Low."""
         with self._lock:
@@ -625,10 +644,11 @@ class OctaBrokerAdapter:
 
                 was_be_active = pos.be_active
                 eval_sl = pos.sl
+                active_tp = pos.tp2 if pos.tp1_hit else tp1
 
                 if side == "BUY":
                     # Check stop loss against active stop at start of candle (conservative: if both SL and TP hit, SL assumed first)
-                    if low <= eval_sl and high >= tp1:
+                    if low <= eval_sl and high >= active_tp:
                         closed = True
                         close_price = eval_sl - 0.05  # exit slippage
                         reason = "STOP_LOSS (Conservative)"
@@ -636,10 +656,30 @@ class OctaBrokerAdapter:
                         closed = True
                         close_price = eval_sl - 0.05
                         reason = "BREAK_EVEN" if was_be_active else "STOP_LOSS"
-                    elif high >= tp1:
-                        closed = True
-                        close_price = tp1 - 0.05
-                        reason = "TAKE_PROFIT_1"
+                    elif high >= active_tp:
+                        if self.partial_tp1 and not pos.tp1_hit and lots >= (self.min_lot * 2):
+                            close_lots = round(math.floor((lots / 2.0) * 100.0) / 100.0, 2)
+                            partial_fill = tp1 - 0.05
+                            partial_pnl = round((partial_fill - entry) * close_lots * self.contract_size, 2)
+                            pos.lots = round(lots - close_lots, 2)
+                            pos.tp1_hit = True
+                            pos.be_active = True
+                            pos.sl = entry
+                            open_positions_changed = True
+                            new_eq_partial = round(self.equity + partial_pnl, 2)
+                            self._record_ledger_pnl(
+                                f"tp1_{pos.ticket}",
+                                "PARTIAL_TP1",
+                                partial_pnl,
+                                new_eq_partial,
+                                f"{pos.execution_type} BUY {close_lots}L {pos.ticket} (PARTIAL_TP1)",
+                            )
+                            self.equity = new_eq_partial
+                            events.append(f"💰 {pos.ticket} (BUY) TP1 50% Partial ({close_lots:.2f} lots @ {partial_fill:.2f}, +${partial_pnl:.2f}). Runner {pos.lots:.2f} lots trailing to TP2 ({pos.tp2:.2f})")
+                        else:
+                            closed = True
+                            close_price = active_tp - 0.05
+                            reason = "TAKE_PROFIT_2" if pos.tp1_hit else "TAKE_PROFIT_1"
                     elif not pos.be_active and high >= entry + be_dist:
                         # Break-Even activated for SUBSEQUENT candles/ticks; cannot trigger exit on this same candle
                         pos.be_active = True
@@ -653,7 +693,7 @@ class OctaBrokerAdapter:
                         pnl_R = round(pnl_usd / max(0.01, one_R), 3)
 
                 else:  # SELL
-                    if high >= eval_sl and low <= tp1:
+                    if high >= eval_sl and low <= active_tp:
                         closed = True
                         close_price = eval_sl + 0.05
                         reason = "STOP_LOSS (Conservative)"
@@ -661,10 +701,30 @@ class OctaBrokerAdapter:
                         closed = True
                         close_price = eval_sl + 0.05
                         reason = "BREAK_EVEN" if was_be_active else "STOP_LOSS"
-                    elif low <= tp1:
-                        closed = True
-                        close_price = tp1 + 0.05
-                        reason = "TAKE_PROFIT_1"
+                    elif low <= active_tp:
+                        if self.partial_tp1 and not pos.tp1_hit and lots >= (self.min_lot * 2):
+                            close_lots = round(math.floor((lots / 2.0) * 100.0) / 100.0, 2)
+                            partial_fill = tp1 + 0.05
+                            partial_pnl = round((entry - partial_fill) * close_lots * self.contract_size, 2)
+                            pos.lots = round(lots - close_lots, 2)
+                            pos.tp1_hit = True
+                            pos.be_active = True
+                            pos.sl = entry
+                            open_positions_changed = True
+                            new_eq_partial = round(self.equity + partial_pnl, 2)
+                            self._record_ledger_pnl(
+                                f"tp1_{pos.ticket}",
+                                "PARTIAL_TP1",
+                                partial_pnl,
+                                new_eq_partial,
+                                f"{pos.execution_type} BUY {close_lots}L {pos.ticket} (PARTIAL_TP1)",
+                            )
+                            self.equity = new_eq_partial
+                            events.append(f"💰 {pos.ticket} (SELL) TP1 50% Partial ({close_lots:.2f} lots @ {partial_fill:.2f}, +${partial_pnl:.2f}). Runner {pos.lots:.2f} lots trailing to TP2 ({pos.tp2:.2f})")
+                        else:
+                            closed = True
+                            close_price = active_tp + 0.05
+                            reason = "TAKE_PROFIT_2" if pos.tp1_hit else "TAKE_PROFIT_1"
                     elif not pos.be_active and low <= entry - be_dist:
                         pos.be_active = True
                         pos.sl = entry

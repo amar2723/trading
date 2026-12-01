@@ -116,6 +116,7 @@ class RiskGovernor:
         conviction_score: float | None = None,
         news_status: Any | None = None,
         consecutive_losses: int | None = None,
+        utc_dt: Any | None = None,
     ) -> RiskApproval:
         # Check -2: Economic News Calendar Blackout Gate
         if self.news_filter is not None:
@@ -146,6 +147,25 @@ class RiskGovernor:
                 approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
                 veto_reason=f"VETO: Asian session chop shield active (Hour {session_hour:02d}:00 UTC). Empirical win rate < 20% in low-liquidity hours."
             )
+
+        # Check 0B: Bank Rollover & Weekend Gap Shield
+        if utc_dt is not None:
+            wd = utc_dt.weekday()  # 4=Fri, 5=Sat, 6=Sun
+            hr = utc_dt.hour
+            mn = utc_dt.minute
+            is_rollover = (hr == 21 and mn >= 55) or (hr == 22 and mn <= 15)
+            is_friday_close = (wd == 4) and (hr > 20 or (hr == 20 and mn >= 30))
+            is_sunday_open = (wd == 6) and (hr < 23 or (hr == 23 and mn < 15))
+            if is_rollover:
+                return RiskApproval(
+                    approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
+                    veto_reason=f"VETO: Daily bank rollover illiquidity window ({hr:02d}:{mn:02d} UTC). Spread spike protection active."
+                )
+            if is_friday_close or wd == 5 or is_sunday_open:
+                return RiskApproval(
+                    approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
+                    veto_reason=f"VETO: Weekend close/open gap shield ({utc_dt.strftime('%a %H:%M UTC')}). Capital preserved."
+                )
         # Check 1: Reconciliation integrity
         if not is_reconciled:
             return RiskApproval(

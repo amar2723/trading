@@ -143,18 +143,19 @@ def test_news_calendar_cleared_after_window():
     nf = NewsCalendarFilter(lockout_minutes=30)
     now_utc = datetime.now(timezone.utc)
 
-    # Event occurred 45 minutes ago -> lockout should be False
-    past_event_time = now_utc - timedelta(minutes=45)
+    # Avoid heuristic window triggering by choosing 10:00 UTC
+    eval_dt = now_utc.replace(hour=10, minute=0, second=0)
+
+    # Event occurred 45 minutes before eval_dt -> lockout should be False
+    past_event_time = eval_dt - timedelta(minutes=45)
     nf.cached_events = [{
         "date": past_event_time.isoformat(),
         "title": "US CPI YoY",
         "country": "USD",
         "impact": "High",
     }]
-    nf.last_fetch_time = now_utc
+    nf.last_fetch_time = eval_dt
 
-    # Avoid heuristic window triggering by choosing 10:00 UTC
-    eval_dt = now_utc.replace(hour=10, minute=0, second=0)
     status = nf.get_news_status(current_dt=eval_dt)
     assert status.is_locked is False
     assert "CLEAR" in status.summary

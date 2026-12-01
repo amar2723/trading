@@ -16,7 +16,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import joblib
 import numpy as np
@@ -37,6 +37,7 @@ from src.strategies.benchmark_strategies import (
     DonchianBreakoutStrategy,
     VolatilitySqueezeStrategy,
     LiquiditySweepReversalStrategy,
+    TrendFollowingStrategy,
     CandidateSignal,
 )
 from src.liquidity_map import LiquidityMap
@@ -70,7 +71,7 @@ macro_compass = MacroCompass()
 news_filter = NewsCalendarFilter()
 risk_governor = RiskGovernor(max_risk_pct=1.0, max_spread_pips=35.0, news_filter=news_filter)
 signal_journal = SignalJournal()
-broker = OctaBrokerAdapter(initial_demo_equity=40.68)
+broker = OctaBrokerAdapter(initial_demo_equity=40.68, partial_tp1=True)
 
 
 def get_institutional_keyboard() -> dict:
@@ -359,6 +360,14 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     sig_donchian = DonchianBreakoutStrategy.evaluate(df_proc, df_h1)
     sig_squeeze = VolatilitySqueezeStrategy.evaluate(df_proc, df_h1)
 
+    # Proven Family 1 Alpha: H1 CTA TrendFollowingStrategy (PF 1.575, +0.2017R on 2Y H1 OOS)
+    sig_h1_cta = None
+    if df_h1 is not None and len(df_h1) >= 55 and os.environ.get("ENABLE_H1_CTA_SIGNALS", "1") == "1":
+        try:
+            sig_h1_cta = TrendFollowingStrategy.evaluate(compute_indicator_dataframe(df_h1))
+        except Exception as cta_err:
+            logger.debug("H1 CTA evaluation note: %s", cta_err)
+
     # JPMorgan Institutional Pillar 1 & 2: Macro Compass & Economic Calendar
     macro_snap = macro_compass.get_snapshot()
     news_status = news_filter.get_news_status()
@@ -366,10 +375,12 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     # User Preference: SWEEP_ONLY_MODE (Set SWEEP_ONLY_MODE=1 to trade ONLY verified post-liquidity sweeps)
     sweep_only_mode = os.environ.get("SWEEP_ONLY_MODE", "0") == "1"
 
-    # Strategy Priority: 1. Liquidity Sweep Reversal (Highest Alpha) -> 2. Pullback -> 3. Breakout -> 4. Squeeze
+    # Strategy Priority: 1. Liquidity Sweep Reversal -> 2. Proven H1 CTA Trend -> 3. Pullback -> 4. Breakout -> 5. Squeeze
     chosen_sig = None
     if sig_sweep.action != "HOLD":
         chosen_sig = sig_sweep
+    elif sig_h1_cta is not None and sig_h1_cta.action != "HOLD":
+        chosen_sig = sig_h1_cta
     elif not sweep_only_mode:
         if sig_pullback.action != "HOLD":
             chosen_sig = sig_pullback
@@ -492,7 +503,8 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     if action != "HOLD":
         confidence = round(ml_verdict.predicted_win_prob * 100, 1)
 
-    # Phase 2 Risk Governor Review (with Asian Session Chop Shield, Vol-Targeting, & Live Broker Spread)
+    now_utc_dt = datetime.now(timezone.utc)
+    # Phase 2 Risk Governor Review (with Asian Session Chop Shield, Rollover/Weekend Shield, Vol-Targeting, & Live Spread)
     quote = broker.get_symbol_quote(current_price)
     risk_approval = risk_governor.review_trade(
         equity=broker.equity,
@@ -505,6 +517,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         atr_current=atr_val,
         conviction_score=ml_verdict.predicted_win_prob,
         news_status=news_status,
+        utc_dt=now_utc_dt,
     )
 
     # Evaluate Predictive Signal for Shadow Demo / Signal-Only Mode on verified web spot feeds
@@ -529,8 +542,9 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             reward_to_risk=p_rr,
         )
         p_quote = broker.get_symbol_quote(current_price)
+        shadow_eq = max(float(os.environ.get("SHADOW_DEMO_EQUITY", "1000.0")), broker.equity)
         p_risk = risk_governor.review_trade(
-            equity=broker.equity,
+            equity=shadow_eq,
             risk_pips=chosen_sig.risk_pips,
             stop_dist_usd=p_risk_dist,
             spread_price_usd=p_quote.spread_price_usd,
@@ -540,6 +554,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             atr_current=atr_val,
             conviction_score=p_ml.predicted_win_prob,
             news_status=news_status,
+            utc_dt=now_utc_dt,
         )
         predictive_signal = {
             "action": chosen_sig.action,

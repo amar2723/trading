@@ -748,3 +748,50 @@ def test_trend_following_and_vwap_reversion_strategies():
     sig_vwap = VWAPReversionStrategy.evaluate(df_vwap)
     assert sig_vwap.action == "BUY"
     assert sig_vwap.sl < sig_vwap.entry < sig_vwap.tp1 < sig_vwap.tp2
+
+
+def test_risk_governor_rollover_and_weekend_shields():
+    from src.risk_governor import RiskGovernor
+    rg = RiskGovernor()
+    # Daily rollover window (22:05 UTC on Tuesday)
+    t_rollover = datetime(2026, 12, 1, 22, 5, tzinfo=timezone.utc)
+    res_roll = rg.review_trade(equity=1000.0, stop_dist_usd=5.0, current_spread_pips=20.0, session_hour=22, utc_dt=t_rollover)
+    assert res_roll.approved is False
+    assert "rollover" in res_roll.veto_reason.lower()
+
+    # Friday late close (20:45 UTC)
+    t_fri = datetime(2026, 12, 4, 20, 45, tzinfo=timezone.utc)
+    res_fri = rg.review_trade(equity=1000.0, stop_dist_usd=5.0, current_spread_pips=20.0, session_hour=20, utc_dt=t_fri)
+    assert res_fri.approved is False
+    assert "weekend" in res_fri.veto_reason.lower()
+
+    # Normal London session (09:00 UTC Tuesday) -> approved
+    t_ok = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+    res_ok = rg.review_trade(equity=1000.0, stop_dist_usd=5.0, current_spread_pips=20.0, session_hour=9, utc_dt=t_ok)
+    assert res_ok.approved is True
+
+
+def test_broker_partial_tp1_and_tp2_runner(tmp_path):
+    from src.broker_adapter import OctaBrokerAdapter
+    b = OctaBrokerAdapter(
+        initial_demo_equity=1000.0,
+        mode="SHADOW_DEMO",
+        csv_file=tmp_path / "trades.csv",
+        ledger_file=tmp_path / "ledger.csv",
+        partial_tp1=True,
+    )
+    pos = b.execute_order(side="BUY", lots=0.02, current_price=3600.0, sl=3595.0, tp1=3608.0, tp2=3615.0)
+    assert pos is not None
+    # Candle 1 hits TP1 (3608.0) -> 50% partial close (0.01 lot), remaining 0.01 trails at BE
+    evs1 = b.on_tick(high=3609.0, low=3600.5, close=3608.0)
+    assert any("TP1 50% Partial" in e for e in evs1)
+    assert pos.ticket in b.open_positions
+    assert b.open_positions[pos.ticket].lots == 0.01
+    assert b.open_positions[pos.ticket].tp1_hit is True
+    assert b.open_positions[pos.ticket].sl == pos.open_price
+
+    # Candle 2 hits TP2 (3615.0) -> remaining 0.01 lot closes at TP2
+    evs2 = b.on_tick(high=3616.0, low=3607.0, close=3615.0)
+    assert any("TAKE_PROFIT_2" in e for e in evs2)
+    assert pos.ticket not in b.open_positions
+    assert b.equity > 1000.0
