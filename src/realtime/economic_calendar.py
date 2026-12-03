@@ -11,7 +11,7 @@ Protects against catastrophic slippage and spread spikes during:
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import requests
 
@@ -88,12 +88,18 @@ class NewsCalendarFilter:
                 event_dt = datetime.fromisoformat(date_str)
                 if event_dt.tzinfo is None:
                     event_dt = event_dt.replace(tzinfo=timezone.utc)
+                else:
+                    event_dt = event_dt.astimezone(timezone.utc)
+                event_ist = event_dt + timedelta(hours=5, minutes=30)
 
                 if event_dt.strftime("%Y-%m-%d") == now_date_str:
                     upcoming_today.append({
                         "title": event.get("title", "High-Impact Event"),
                         "time_utc": event_dt.strftime("%H:%M UTC"),
+                        "time_ist": event_ist.strftime("%H:%M IST"),
                         "impact": event.get("impact", "High"),
+                        "forecast": event.get("forecast", ""),
+                        "previous": event.get("previous", ""),
                     })
 
                 diff_min = (event_dt - now).total_seconds() / 60.0
@@ -103,7 +109,7 @@ class NewsCalendarFilter:
                     is_locked = True
                     active_event = event.get("title", "High-Impact USD News")
                     min_diff = round(diff_min, 1)
-                    lockout_reason = f"NEWS LOCKOUT: {active_event} at {event_dt.strftime('%H:%M UTC')} (In {diff_min:.0f}m)"
+                    lockout_reason = f"NEWS LOCKOUT: {active_event} at {event_dt.strftime('%H:%M UTC')} / {event_ist.strftime('%H:%M IST')} (In {diff_min:.0f}m)"
                     break
             except Exception:
                 continue
