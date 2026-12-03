@@ -45,6 +45,11 @@ def detect_pattern(
     if len(df) < required_rows:
         return _none_signal()
 
+    if "timestamp" in df.columns:
+        ts_series = pd.to_datetime(df["timestamp"], errors="coerce")
+        if not ts_series.is_monotonic_increasing:
+            df = df.assign(timestamp=ts_series).sort_values("timestamp").reset_index(drop=True)
+
     previous_idx = -3 if use_closed_candle else -2
     current_idx = -2 if use_closed_candle else -1
 
@@ -154,7 +159,9 @@ def print_debug(signal: PatternSignal) -> None:
 
 
 def _score_confidence(score: int) -> float:
-    return {3: 75.0, 4: 90.0}.get(score, 0.0)
+    if score <= 0:
+        return 0.0
+    return float(min(95.0, 30.0 + 15.0 * score))
 
 
 def _reason(conditions: dict[str, bool]) -> str:

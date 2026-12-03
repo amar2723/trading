@@ -56,6 +56,7 @@ def detect_patterns(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     if "timestamp" in out.columns:
         out["timestamp"] = pd.to_datetime(out["timestamp"], errors="coerce")
+        out = out.sort_values("timestamp").reset_index(drop=True)
     out = detect_liquidity_sweeps(out)
     out = detect_bos(out)
     out = detect_mss(out)
