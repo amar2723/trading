@@ -1072,19 +1072,22 @@ def format_telemetry_pulse(setup: dict, broker: OctaBrokerAdapter, mgr: Producti
 def format_macro_card(snapshot: MacroSnapshot | None) -> str:
     if not snapshot:
         return "🧭 *Macro Compass*: Data currently unavailable."
+    dxy_dir = "RISING (Gold Headwind)" if snapshot.dxy_change_pct > 0.05 else ("FALLING (Gold Tailwind)" if snapshot.dxy_change_pct < -0.05 else "FLAT")
+    y_dir = "RISING (Gold Headwind)" if snapshot.us10y_change_bps > 0.5 else ("FALLING (Gold Tailwind)" if snapshot.us10y_change_bps < -0.5 else "FLAT")
+    feed_lbl = "LIVE" if snapshot.is_live else "FALLBACK"
     return (
-        f"🧭 *JPMORGAN INSTITUTIONAL MACRO COMPASS*\n"
+        f"🧭 *JPMORGAN INSTITUTIONAL MACRO COMPASS* (`{feed_lbl}`)\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
         f"• 🏛️ *Regime Verdict*: *{snapshot.regime}*\n"
         f"• ⚖️ *Concordance Score*: `{snapshot.concordance_score:+.2f}` (Range: -1.0 to +1.0)\n\n"
         f"💵 *US Dollar Index (DXY / DX-Y.NYB)*:\n"
         f"  ↳ Spot Price: `{snapshot.dxy_price:.2f}`\n"
         f"  ↳ 24h Change: `{snapshot.dxy_change_pct:+.2f}%`\n"
-        f"  ↳ 5-Day Trend: `{snapshot.dxy_trend}`\n\n"
+        f"  ↳ Direction: `{dxy_dir}`\n\n"
         f"📉 *US 10-Year Treasury Yield (^TNX)*:\n"
         f"  ↳ Current Yield: `{snapshot.us10y_yield:.3f}%`\n"
         f"  ↳ 24h Change: `{snapshot.us10y_change_bps:+.1f} bps`\n"
-        f"  ↳ 5-Day Trend: `{snapshot.us10y_trend}`\n\n"
+        f"  ↳ Direction: `{y_dir}`\n\n"
         f"💡 *Mechanism*: DXY and US10Y have negative correlation with Gold. When concordance is > +0.25 (both falling), Gold has an institutional tailwind; when < -0.25, longs face an adverse +0.25R hurdle."
     )
 
