@@ -69,6 +69,7 @@ class RiskGovernor:
         news_filter: Any | None = None,    # Optional NewsCalendarFilter instance
         atr_benchmark: float = 3.50,       # Baseline ATR for volatility targeting
         consecutive_loss_limit: int = 3,   # Cooldown trip limit
+        use_empirical_trap_hours: bool = False,  # Empirical Trap-Hour Gate {2, 5, 10, 16, 20, 23} UTC
     ):
         self.max_risk_pct = max_risk_pct
         self.max_spread_pips = max_spread_pips
@@ -81,6 +82,7 @@ class RiskGovernor:
         self.news_filter = news_filter
         self.atr_benchmark = atr_benchmark
         self.consecutive_loss_limit = consecutive_loss_limit
+        self.use_empirical_trap_hours = use_empirical_trap_hours
         self.consecutive_losses = 0
 
     def record_trade_result(self, pnl_usd: float) -> None:
@@ -117,6 +119,8 @@ class RiskGovernor:
         news_status: Any | None = None,
         consecutive_losses: int | None = None,
         utc_dt: Any | None = None,
+        atr_benchmark: float | None = None,
+        strategy_risk_scale: float = 1.0,
     ) -> RiskApproval:
         # Check -2: Economic News Calendar Blackout Gate
         if self.news_filter is not None:
@@ -141,31 +145,41 @@ class RiskGovernor:
                 veto_reason=f"VETO: Consecutive loss cooldown ({eff_losses} consecutive losses >= limit {self.consecutive_loss_limit}). Stand down active."
             )
 
-        # Check 0: Asian session chop shield (00:00 - 06:00 UTC)
-        if session_hour is not None and 0 <= session_hour <= 6:
+        # Check 0: Empirical Trap-Hour Gate vs Legacy Asian session chop shield
+        eff_hour = session_hour if session_hour is not None else (utc_dt.hour if utc_dt is not None else None)
+        if self.use_empirical_trap_hours:
+            trap_hours = {2, 5, 10, 16, 20, 23}
+            if eff_hour is not None and eff_hour in trap_hours:
+                return RiskApproval(
+                    approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
+                    veto_reason=f"VETO: Empirical Trap-Hour Gate active (Hour {eff_hour:02d}:00 UTC in {sorted(trap_hours)})."
+                )
+        elif eff_hour is not None and 0 <= eff_hour <= 6:
             return RiskApproval(
                 approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
-                veto_reason=f"VETO: Asian session chop shield active (Hour {session_hour:02d}:00 UTC). Empirical win rate < 20% in low-liquidity hours."
+                veto_reason=f"VETO: Asian session chop shield active (Hour {eff_hour:02d}:00 UTC). Empirical win rate < 20% in low-liquidity hours."
             )
 
-        # Check 0B: Bank Rollover & Weekend Gap Shield
+        # Check 0B: Bank Rollover, Weekend Gap Shield & Day-of-Week Risk Scaling
+        dow_factor = 1.0
         if utc_dt is not None:
             wd = utc_dt.weekday()  # 4=Fri, 5=Sat, 6=Sun
             hr = utc_dt.hour
             mn = utc_dt.minute
             is_rollover = (hr == 21 and mn >= 55) or (hr == 22 and mn <= 15)
             is_friday_close = (wd == 4) and (hr > 20 or (hr == 20 and mn >= 30))
-            is_sunday_open = (wd == 6) and (hr < 23 or (hr == 23 and mn < 15))
             if is_rollover:
                 return RiskApproval(
                     approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
                     veto_reason=f"VETO: Daily bank rollover illiquidity window ({hr:02d}:{mn:02d} UTC). Spread spike protection active."
                 )
-            if is_friday_close or wd == 5 or is_sunday_open:
+            if is_friday_close or wd == 5 or wd == 6:
                 return RiskApproval(
                     approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
                     veto_reason=f"VETO: Weekend close/open gap shield ({utc_dt.strftime('%a %H:%M UTC')}). Capital preserved."
                 )
+            if wd == 4:
+                dow_factor = 0.50
         # Check 1: Reconciliation integrity
         if not is_reconciled:
             return RiskApproval(
@@ -247,8 +261,9 @@ class RiskGovernor:
                 pass
 
         # Volatility Targeting Scalar (k_vol)
+        eff_atr_benchmark = atr_benchmark if (atr_benchmark is not None and atr_benchmark > 0) else self.atr_benchmark
         if atr_current is not None and atr_current > 0:
-            k_vol = max(0.50, min(1.50, round(self.atr_benchmark / atr_current, 3)))
+            k_vol = max(0.50, min(1.50, round(eff_atr_benchmark / atr_current, 3)))
         else:
             k_vol = 1.0
 
@@ -263,9 +278,13 @@ class RiskGovernor:
         else:
             conviction_factor = 1.00
 
-        # Dynamic Risk Budget: Scales down when volatility expands or conviction is modest
+        # Dynamic Risk Budget: Scales down when volatility expands, conviction is modest, on Friday, or when throttled
         # Hard cap at max_risk_pct prevents breaching the 1.0% safety boundary
-        effective_risk_pct = min(self.max_risk_pct, round(self.max_risk_pct * k_vol * conviction_factor, 3))
+        eff_strat_scale = max(0.25, min(1.0, float(strategy_risk_scale)))
+        effective_risk_pct = min(
+            self.max_risk_pct,
+            round(self.max_risk_pct * k_vol * conviction_factor * dow_factor * eff_strat_scale, 3),
+        )
         max_allowed_risk_usd = round(equity * (effective_risk_pct / 100.0), 4)
 
         # Raw lot size that strictly respects the risk budget

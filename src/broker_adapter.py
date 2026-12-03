@@ -121,6 +121,7 @@ class BrokerPosition:
     pnl_R: float = 0.0
     execution_type: Literal["PAPER_SIMULATION", "BROKER_DEMO_MT5"] = "PAPER_SIMULATION"
     tp1_hit: bool = False
+    max_hold_hours: float | None = None
 
 
 class OctaBrokerAdapter:
@@ -295,6 +296,8 @@ class OctaBrokerAdapter:
                     if not ticket:
                         continue
                     try:
+                        raw_mhh = row.get("max_hold_hours", "")
+                        mhh = float(raw_mhh) if raw_mhh not in (None, "", "None") else None
                         pos = BrokerPosition(
                             ticket=ticket,
                             symbol=row.get("symbol", self.symbol),
@@ -308,6 +311,7 @@ class OctaBrokerAdapter:
                             be_active=(str(row.get("be_active", "False")).strip().lower() in ("true", "1")),
                             status="OPEN",
                             execution_type="PAPER_SIMULATION",
+                            max_hold_hours=mhh,
                         )
                         if pos.open_price <= 0 or pos.lots <= 0:
                             raise ValueError(f"Invalid open position values: price={pos.open_price}, lots={pos.lots}")
@@ -333,13 +337,14 @@ class OctaBrokerAdapter:
                 writer = csv.writer(f)
                 writer.writerow([
                     "ticket", "symbol", "side", "lots", "open_price", "open_time",
-                    "sl", "tp1", "tp2", "be_active", "status", "execution_type"
+                    "sl", "tp1", "tp2", "be_active", "status", "execution_type", "max_hold_hours"
                 ])
                 for pos in self.open_positions.values():
                     writer.writerow([
                         pos.ticket, pos.symbol, pos.side, f"{pos.lots:.2f}", f"{pos.open_price:.2f}",
                         pos.open_time, f"{pos.sl:.2f}", f"{pos.tp1:.2f}", f"{pos.tp2:.2f}",
-                        str(pos.be_active), pos.status, "PAPER_SIMULATION"
+                        str(pos.be_active), pos.status, "PAPER_SIMULATION",
+                        "" if pos.max_hold_hours is None else str(pos.max_hold_hours),
                     ])
                 f.flush()
                 try:
@@ -551,6 +556,7 @@ class OctaBrokerAdapter:
         sl: float,
         tp1: float,
         tp2: float,
+        max_hold_hours: float | None = None,
     ) -> BrokerPosition | None:
         """Executes a paper order with spread and slippage modeling. Rejects invalid volume or quarantined state."""
         with self._lock:
@@ -592,6 +598,7 @@ class OctaBrokerAdapter:
                 be_active=False,
                 status="OPEN",
                 execution_type="PAPER_SIMULATION",
+                max_hold_hours=max_hold_hours,
             )
             self.open_positions[ticket] = pos
             self._save_open_positions()
@@ -613,12 +620,22 @@ class OctaBrokerAdapter:
                 pass
         self.seen_event_ids.add(event_id)
 
-    def on_tick(self, high: float, low: float, close: float) -> list[str]:
+    def on_tick(
+        self,
+        high: float,
+        low: float,
+        close: float,
+        now_utc: datetime | None = None,
+    ) -> list[str]:
         """Evaluates open positions tick-by-tick against real High and Low."""
         with self._lock:
             if self.is_ledger_corrupted or self.is_positions_corrupted:
                 logger.critical("on_tick BLOCKED: Adapter in quarantined state.")
                 return ["VETO: Adapter in quarantined state"]
+
+            ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+            if ref_now.tzinfo is None:
+                ref_now = ref_now.replace(tzinfo=timezone.utc)
 
             events = []
             open_positions_changed = False
@@ -645,6 +662,17 @@ class OctaBrokerAdapter:
                 was_be_active = pos.be_active
                 eval_sl = pos.sl
                 active_tp = pos.tp2 if pos.tp1_hit else tp1
+
+                is_time_expired = False
+                if pos.max_hold_hours is not None and pos.max_hold_hours > 0 and pos.open_time:
+                    try:
+                        open_dt = datetime.fromisoformat(pos.open_time)
+                    except ValueError:
+                        open_dt = datetime.strptime(pos.open_time, "%Y-%m-%d %H:%M:%S")
+                    if open_dt.tzinfo is None:
+                        open_dt = open_dt.replace(tzinfo=timezone.utc)
+                    elapsed_hours = (ref_now - open_dt).total_seconds() / 3600.0
+                    is_time_expired = elapsed_hours >= pos.max_hold_hours
 
                 if side == "BUY":
                     # Check stop loss against active stop at start of candle (conservative: if both SL and TP hit, SL assumed first)
@@ -680,6 +708,10 @@ class OctaBrokerAdapter:
                             closed = True
                             close_price = active_tp - 0.05
                             reason = "TAKE_PROFIT_2" if pos.tp1_hit else "TAKE_PROFIT_1"
+                    elif is_time_expired:
+                        closed = True
+                        close_price = round(close - 0.05, 2)
+                        reason = f"TIME_STOP_{pos.max_hold_hours:g}H"
                     elif not pos.be_active and high >= entry + be_dist:
                         # Break-Even activated for SUBSEQUENT candles/ticks; cannot trigger exit on this same candle
                         pos.be_active = True
@@ -725,6 +757,10 @@ class OctaBrokerAdapter:
                             closed = True
                             close_price = active_tp + 0.05
                             reason = "TAKE_PROFIT_2" if pos.tp1_hit else "TAKE_PROFIT_1"
+                    elif is_time_expired:
+                        closed = True
+                        close_price = round(close + 0.05, 2)
+                        reason = f"TIME_STOP_{pos.max_hold_hours:g}H"
                     elif not pos.be_active and low <= entry - be_dist:
                         pos.be_active = True
                         pos.sl = entry
@@ -739,7 +775,7 @@ class OctaBrokerAdapter:
                 if closed:
                     pos.status = "CLOSED"
                     pos.close_price = close_price
-                    pos.close_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                    pos.close_time = ref_now.strftime("%Y-%m-%d %H:%M:%S")
                     pos.close_reason = reason
                     pos.pnl_usd = pnl_usd
                     pos.pnl_pips = pnl_pips

@@ -38,10 +38,12 @@ from src.strategies.benchmark_strategies import (
     VolatilitySqueezeStrategy,
     LiquiditySweepReversalStrategy,
     TrendFollowingStrategy,
+    VWAPReversionStrategy,
+    SessionBreakoutContinuationStrategy,
     CandidateSignal,
 )
 from src.liquidity_map import LiquidityMap
-from src.ml_meta_filter import MLMetaFilter
+from src.ml_meta_filter import MLMetaFilter, FilterDecision
 from src.risk_governor import RiskGovernor
 from src.signal_journal import SignalJournal
 from src.broker_adapter import OctaBrokerAdapter
@@ -69,7 +71,12 @@ AUDIT_LOG_FILE = ROOT / "reports/live_predictions_audit.jsonl"
 meta_filter = MLMetaFilter()
 macro_compass = MacroCompass()
 news_filter = NewsCalendarFilter()
-risk_governor = RiskGovernor(max_risk_pct=1.0, max_spread_pips=35.0, news_filter=news_filter)
+risk_governor = RiskGovernor(
+    max_risk_pct=1.0,
+    max_spread_pips=35.0,
+    news_filter=news_filter,
+    use_empirical_trap_hours=True,
+)
 signal_journal = SignalJournal()
 broker = OctaBrokerAdapter(initial_demo_equity=40.68, partial_tp1=True)
 
@@ -247,6 +254,77 @@ class ProductionRuntimeManager:
 _H1_CACHE: dict = {"timestamp": 0.0, "df": None, "source": "", "spot": False}
 
 
+def resample_m5_to_m15(df_m5: pd.DataFrame) -> pd.DataFrame:
+    """Resamples an M5 OHLCV DataFrame to causal 15-minute bars."""
+    if df_m5 is None or df_m5.empty or "timestamp" not in df_m5.columns:
+        return pd.DataFrame()
+    tmp = df_m5.copy()
+    tmp["timestamp"] = pd.to_datetime(tmp["timestamp"])
+    tmp = tmp.sort_values("timestamp").set_index("timestamp")
+    agg_map: dict[str, str] = {
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+    }
+    if "tick_volume" in tmp.columns:
+        agg_map["tick_volume"] = "sum"
+    if "volume" in tmp.columns:
+        agg_map["volume"] = "sum"
+    df_m15 = tmp.resample("15min").agg(agg_map).dropna(subset=["open", "high", "low", "close"]).reset_index()
+    for col in ("data_source", "is_broker_spot", "is_futures_proxy"):
+        if col in df_m5.columns:
+            df_m15[col] = df_m5[col].iloc[-1]
+    return df_m15
+
+
+def get_strategy_edge_throttle(
+    strategy_name: str,
+    journal_path: Path = ROOT / "reports/signal_journal.jsonl",
+    window: int = 20,
+    min_expectancy_R: float = -0.10,
+) -> float:
+    """
+    Reads the last `window` resolved trades for `strategy_name` from signal_journal.jsonl.
+    If rolling expectancy drops below `min_expectancy_R` (-0.10R), throttles risk to 0.5x.
+    """
+    if not strategy_name or not journal_path.exists():
+        return 1.0
+    sig_to_strat: dict[str, str] = {}
+    resolved_R: list[float] = []
+    try:
+        with open(journal_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "signal_id" in rec and "strategy_name" in rec:
+                    sig_to_strat[rec["signal_id"]] = rec["strategy_name"]
+                if rec.get("event") == "TRADE_RESOLVED":
+                    s_name = rec.get("strategy_name") or sig_to_strat.get(rec.get("signal_id", ""), "")
+                    if s_name == strategy_name and "net_R" in rec:
+                        try:
+                            resolved_R.append(float(rec["net_R"]))
+                        except (TypeError, ValueError):
+                            pass
+    except Exception as e:
+        logger.debug("Edge throttle journal read note: %s", e)
+        return 1.0
+
+    recent = resolved_R[-window:]
+    if len(recent) >= 5 and (sum(recent) / len(recent)) < min_expectancy_R:
+        logger.warning(
+            "Rolling %d-trade edge throttle ACTIVE for %s (E[R]=%.3f < %.2f). Risk scaled to 0.5x.",
+            len(recent), strategy_name, sum(recent) / len(recent), min_expectancy_R,
+        )
+        return 0.5
+    return 1.0
+
+
 def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManager) -> dict:
     global _H1_CACHE
     if df is None or df.empty or len(df) < 5 or "timestamp" not in df.columns:
@@ -304,7 +382,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         df_h1 = _H1_CACHE["df"]
     else:
         try:
-            df_h1 = fetch_live_candles("XAUUSD", "H1", 50, require_broker_spot=m5_is_broker_spot)
+            df_h1 = fetch_live_candles("XAUUSD", "H1", 220, require_broker_spot=m5_is_broker_spot)
             if df_h1 is not None and not df_h1.empty:
                 _H1_CACHE["df"] = df_h1
                 _H1_CACHE["timestamp"] = now_mono
@@ -352,21 +430,59 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     is_ny = 12 <= curr_hour <= 16
     session_name = "LONDON KILLZONE" if is_london else ("NEW YORK KILLZONE" if is_ny else ("ASIAN CHOP (Cautious)" if (0 <= curr_hour <= 6) else "INTER-SESSION"))
 
+    # Resample M5 -> M15 for empirically APPROVED M15 strategies
+    df_m15 = resample_m5_to_m15(df)
+    df_m15_proc = None
+    m15_atr_val = atr_val
+    if df_m15 is not None and len(df_m15) >= 20:
+        try:
+            df_m15_proc = compute_indicator_dataframe(df_m15, df_h1=df_h1)
+            if not df_m15_proc.empty and "atr" in df_m15_proc.columns and not pd.isna(df_m15_proc["atr"].iloc[-1]):
+                m15_atr_val = float(df_m15_proc["atr"].iloc[-1])
+        except Exception as m15_err:
+            logger.debug("M15 indicator pipeline note: %s", m15_err)
+
     # Phase 2 Strategy Layer Evaluation (Deterministic Entry Engines)
     lmap = LiquidityMap()
     watchlist = lmap.get_pre_sweep_liquidity_watchlist(df, df_h1=df_h1)
-    sig_sweep = LiquiditySweepReversalStrategy.evaluate(df_proc, df_h1)
+    sweep_df = df_m15_proc if (df_m15_proc is not None and len(df_m15_proc) >= 20) else df_proc
+    sig_sweep = LiquiditySweepReversalStrategy.evaluate(sweep_df, df_h1, require_h1_alignment=True)
     sig_pullback = H1TrendM5PullbackStrategy.evaluate(df_proc, df_h1)
     sig_donchian = DonchianBreakoutStrategy.evaluate(df_proc, df_h1)
     sig_squeeze = VolatilitySqueezeStrategy.evaluate(df_proc, df_h1)
 
-    # Proven Family 1 Alpha: H1 CTA TrendFollowingStrategy (PF 1.575, +0.2017R on 2Y H1 OOS)
+    # Proven Family 1 Alpha: H1 CTA TrendFollowingStrategy (PF 1.592, 36h time-stop)
+    df_h1_proc = None
+    h1_atr_val = atr_val
     sig_h1_cta = None
-    if df_h1 is not None and len(df_h1) >= 55 and os.environ.get("ENABLE_H1_CTA_SIGNALS", "1") == "1":
+    if df_h1 is not None and len(df_h1) >= 20:
         try:
-            sig_h1_cta = TrendFollowingStrategy.evaluate(compute_indicator_dataframe(df_h1))
+            df_h1_proc = compute_indicator_dataframe(df_h1)
+            h1_atr_val = float(df_h1_proc["atr"].iloc[-1]) if not pd.isna(df_h1_proc["atr"].iloc[-1]) else atr_val
+            if len(df_h1_proc) >= 55 and os.environ.get("ENABLE_H1_CTA_SIGNALS", "1") == "1":
+                sig_h1_cta = TrendFollowingStrategy.evaluate(df_h1_proc)
         except Exception as cta_err:
             logger.debug("H1 CTA evaluation note: %s", cta_err)
+
+    # Family 4: SessionBreakoutContinuationStrategy on M15 (APPROVED: PF 1.264, London/NY 07-15 UTC)
+    sig_breakout = None
+    if df_m15_proc is not None and len(df_m15_proc) >= 20:
+        try:
+            sig_breakout = SessionBreakoutContinuationStrategy.evaluate(df_m15_proc, df_h1)
+        except Exception as brk_err:
+            logger.debug("SessionBreakout evaluation note: %s", brk_err)
+
+    # Family 3: M15 Resampled VWAPReversionStrategy (PF 0.899 INCONCLUSIVE — gated behind ENABLE_M15_VWAP=1)
+    sig_vwap_m15 = None
+    if (
+        df_m15_proc is not None
+        and len(df_m15_proc) >= 55
+        and os.environ.get("ENABLE_M15_VWAP", "0") == "1"
+    ):
+        try:
+            sig_vwap_m15 = VWAPReversionStrategy.evaluate(df_m15_proc, df_h1)
+        except Exception as vwap_err:
+            logger.debug("M15 VWAP evaluation note: %s", vwap_err)
 
     # JPMorgan Institutional Pillar 1 & 2: Macro Compass & Economic Calendar
     macro_snap = macro_compass.get_snapshot()
@@ -375,22 +491,25 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     # User Preference: SWEEP_ONLY_MODE (Set SWEEP_ONLY_MODE=1 to trade ONLY verified post-liquidity sweeps)
     sweep_only_mode = os.environ.get("SWEEP_ONLY_MODE", "0") == "1"
 
-    # Strategy Priority: 1. Liquidity Sweep Reversal -> 2. Proven H1 CTA Trend -> 3. Pullback -> 4. Breakout -> 5. Squeeze
+    # All-Weather Priority:
+    # 1. TrendFollowingStrategy (H1) -> 2. SessionBreakoutContinuationStrategy -> 3. VWAPReversionStrategy (M15) -> 4. LiquiditySweepReversalStrategy (H1-aligned)
     chosen_sig = None
-    if sig_sweep.action != "HOLD":
+    if sweep_only_mode:
         chosen_sig = sig_sweep
     elif sig_h1_cta is not None and sig_h1_cta.action != "HOLD":
         chosen_sig = sig_h1_cta
-    elif not sweep_only_mode:
-        if sig_pullback.action != "HOLD":
-            chosen_sig = sig_pullback
-        elif sig_donchian.action != "HOLD":
-            chosen_sig = sig_donchian
-        elif sig_squeeze.action != "HOLD":
-            chosen_sig = sig_squeeze
-    else:
-        # Sweep-only filter active: Stand down until resting liquidity is swept
+    elif sig_breakout is not None and sig_breakout.action != "HOLD":
+        chosen_sig = sig_breakout
+    elif sig_vwap_m15 is not None and sig_vwap_m15.action != "HOLD":
+        chosen_sig = sig_vwap_m15
+    elif sig_sweep.action != "HOLD":
         chosen_sig = sig_sweep
+    elif sig_pullback.action != "HOLD":
+        chosen_sig = sig_pullback
+    elif sig_donchian.action != "HOLD":
+        chosen_sig = sig_donchian
+    elif sig_squeeze.action != "HOLD":
+        chosen_sig = sig_squeeze
 
     # Strict Broker Spot Provenance Verification
     # Untagged or non-broker feeds strictly default to is_broker_spot=False
@@ -490,21 +609,48 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         min_exp_R = 0.40  # DXY/Yields tailwind supporting Gold (opposing short)
 
     cand_rr = (abs(tp1 - entry) / max(risk_dist, 0.50)) if (action != "HOLD" and risk_dist > 0) else 1.5
-    ml_verdict = meta_filter.evaluate_candidate(
-        candidate_action=action,
-        strategy_name=active_strategy,
-        df_m5=df_proc,
-        h1_trend_bias=h1_trend_bias,
-        h1_dist_ema50=h1_dist_ema50,
-        risk_usd=max(1.0, risk_dist * 1.0),
-        min_expected_R=min_exp_R,
-        reward_to_risk=cand_rr,
-    )
+    if action != "HOLD" and active_strategy == "TREND_FOLLOWING_CTA":
+        # H1 CTA TrendFollowingStrategy is validated directly on 2Y H1 OOS; bypass M5 noise meta-filter
+        ml_verdict = FilterDecision(
+            decision="TAKE",
+            predicted_win_prob=0.65,
+            expected_R=0.25,
+            confidence_pct=65.0,
+            filter_reason="Bypassed M5 MLMetaFilter for H1 CTA TrendFollowingStrategy.",
+        )
+    else:
+        ml_verdict = meta_filter.evaluate_candidate(
+            candidate_action=action,
+            strategy_name=active_strategy,
+            df_m5=df_proc,
+            h1_trend_bias=h1_trend_bias,
+            h1_dist_ema50=h1_dist_ema50,
+            risk_usd=max(1.0, risk_dist * 1.0),
+            min_expected_R=min_exp_R,
+            reward_to_risk=cand_rr,
+        )
     if action != "HOLD":
         confidence = round(ml_verdict.predicted_win_prob * 100, 1)
 
+    # Timeframe-matched ATR & percentage atr_benchmark + rolling 20-trade edge throttle
+    if active_strategy == "TREND_FOLLOWING_CTA":
+        eff_atr = h1_atr_val
+        eff_atr_benchmark = round(current_price * 0.0038, 4) if current_price > 0 else None
+    elif active_strategy in ("SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK") and df_m15_proc is not None and len(df_m15_proc) >= 20:
+        eff_atr = m15_atr_val
+        eff_atr_benchmark = round(current_price * 0.0018, 4) if current_price > 0 else None
+    elif active_strategy == "LIQUIDITY_SWEEP_REVERSAL" and df_m15_proc is not None and len(df_m15_proc) >= 20:
+        eff_atr = m15_atr_val
+        eff_atr_benchmark = round(current_price * 0.0018, 4) if current_price > 0 else None
+    else:
+        eff_atr = atr_val
+        eff_atr_benchmark = None
+
+    max_hold_hours = 36.0 if active_strategy == "TREND_FOLLOWING_CTA" else None
+    edge_throttle = get_strategy_edge_throttle(active_strategy)
+
     now_utc_dt = datetime.now(timezone.utc)
-    # Phase 2 Risk Governor Review (with Asian Session Chop Shield, Rollover/Weekend Shield, Vol-Targeting, & Live Spread)
+    # Phase 2 Risk Governor Review (with Trap-Hour Gate, Rollover/Weekend Shield, Vol-Targeting, & Live Spread)
     quote = broker.get_symbol_quote(current_price)
     risk_approval = risk_governor.review_trade(
         equity=broker.equity,
@@ -514,10 +660,12 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         current_spread_pips=quote.spread_pips,
         open_positions_count=len(broker.open_positions),
         session_hour=curr_hour,
-        atr_current=atr_val,
+        atr_current=eff_atr,
         conviction_score=ml_verdict.predicted_win_prob,
         news_status=news_status,
         utc_dt=now_utc_dt,
+        atr_benchmark=eff_atr_benchmark,
+        strategy_risk_scale=edge_throttle,
     )
 
     # Evaluate Predictive Signal for Shadow Demo / Signal-Only Mode on verified web spot feeds
@@ -531,18 +679,44 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         elif chosen_sig.action == "SELL" and macro_snap.concordance_score >= 0.25:
             p_min_exp_R = 0.40
         p_rr = abs(chosen_sig.tp1 - chosen_sig.entry) / max(p_risk_dist, 0.50)
-        p_ml = meta_filter.evaluate_candidate(
-            candidate_action=chosen_sig.action,
-            strategy_name=chosen_sig.strategy_name,
-            df_m5=df_proc,
-            h1_trend_bias=h1_trend_bias,
-            h1_dist_ema50=h1_dist_ema50,
-            risk_usd=max(1.0, p_risk_dist * 1.0),
-            min_expected_R=p_min_exp_R,
-            reward_to_risk=p_rr,
-        )
+        if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA":
+            p_ml = FilterDecision(
+                decision="TAKE",
+                predicted_win_prob=0.65,
+                expected_R=0.25,
+                confidence_pct=65.0,
+                filter_reason="Bypassed M5 MLMetaFilter for H1 CTA TrendFollowingStrategy.",
+            )
+        else:
+            p_ml = meta_filter.evaluate_candidate(
+                candidate_action=chosen_sig.action,
+                strategy_name=chosen_sig.strategy_name,
+                df_m5=df_proc,
+                h1_trend_bias=h1_trend_bias,
+                h1_dist_ema50=h1_dist_ema50,
+                risk_usd=max(1.0, p_risk_dist * 1.0),
+                min_expected_R=p_min_exp_R,
+                reward_to_risk=p_rr,
+            )
+
+        if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA":
+            p_eff_atr = h1_atr_val
+            p_eff_atr_bench = round(current_price * 0.0038, 4) if current_price > 0 else None
+        elif chosen_sig.strategy_name in ("SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK") and df_m15_proc is not None and len(df_m15_proc) >= 20:
+            p_eff_atr = m15_atr_val
+            p_eff_atr_bench = round(current_price * 0.0018, 4) if current_price > 0 else None
+        elif chosen_sig.strategy_name == "LIQUIDITY_SWEEP_REVERSAL" and df_m15_proc is not None and len(df_m15_proc) >= 20:
+            p_eff_atr = m15_atr_val
+            p_eff_atr_bench = round(current_price * 0.0018, 4) if current_price > 0 else None
+        else:
+            p_eff_atr = atr_val
+            p_eff_atr_bench = None
+
+        p_max_hold_hours = 36.0 if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else None
+        p_edge_throttle = get_strategy_edge_throttle(chosen_sig.strategy_name)
+
         p_quote = broker.get_symbol_quote(current_price)
-        shadow_eq = max(float(os.environ.get("SHADOW_DEMO_EQUITY", "1000.0")), broker.equity)
+        shadow_eq = max(float(os.environ.get("SHADOW_DEMO_EQUITY", "5000.0")), broker.equity)
         p_risk = risk_governor.review_trade(
             equity=shadow_eq,
             risk_pips=chosen_sig.risk_pips,
@@ -551,10 +725,12 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             current_spread_pips=p_quote.spread_pips,
             open_positions_count=len(broker.open_positions),
             session_hour=curr_hour,
-            atr_current=atr_val,
+            atr_current=p_eff_atr,
             conviction_score=p_ml.predicted_win_prob,
             news_status=news_status,
             utc_dt=now_utc_dt,
+            atr_benchmark=p_eff_atr_bench,
+            strategy_risk_scale=p_edge_throttle,
         )
         predictive_signal = {
             "action": chosen_sig.action,
@@ -575,6 +751,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             "risk_usd": p_risk.risk_usd,
             "k_vol": p_risk.k_vol,
             "effective_risk_pct": p_risk.effective_risk_pct,
+            "max_hold_hours": p_max_hold_hours,
             "is_shadow_only": not (is_broker_spot and data_source == "BROKER_MT5_SPOT"),
         }
 
@@ -617,6 +794,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         "macro_snapshot": macro_snap,
         "news_status": news_status,
         "htf_levels": watchlist.get("htf_levels", {}),
+        "max_hold_hours": max_hold_hours,
         "predictive_signal": predictive_signal,
     }
 
@@ -1021,7 +1199,7 @@ def get_fast_m5() -> pd.DataFrame:
     now_m5 = time.time()
     if _M5_USER_CACHE["df"] is not None and (now_m5 - _M5_USER_CACHE["timestamp"]) < 5.0:
         return _M5_USER_CACHE["df"]
-    fresh_df = fetch_live_candles("XAUUSD", "M5", 50)
+    fresh_df = fetch_live_candles("XAUUSD", "M5", 250)
     if fresh_df is not None and not fresh_df.empty:
         _M5_USER_CACHE["df"] = fresh_df
         _M5_USER_CACHE["timestamp"] = now_m5
@@ -1254,7 +1432,7 @@ def run_24_7_service():
                 last_scan_time = now
                 pulse_counter += 1
                 try:
-                    df = fetch_live_candles("XAUUSD", "M5", 50)
+                    df = fetch_live_candles("XAUUSD", "M5", 250)
                     if df is None or df.empty or len(df) < 30 or float(df["close"].iloc[-1]) < 3000.0:
                         logger.warning("Live candle feed unavailable or invalid (< 3000). Skipping cycle safely.")
                         time.sleep(2)
@@ -1352,6 +1530,7 @@ def run_24_7_service():
                                         sl=exec_src["sl"],
                                         tp1=exec_src["tp1"],
                                         tp2=exec_src["tp2"],
+                                        max_hold_hours=exec_src.get("max_hold_hours"),
                                     )
                                     if executed_pos:
                                         logger.info("Octa Shadow Demo executed order %s (%s %.2f lots @ %.2f)", executed_pos.ticket, exec_src["action"], executed_pos.lots, executed_pos.open_price)

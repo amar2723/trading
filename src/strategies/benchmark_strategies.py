@@ -377,10 +377,33 @@ class LiquiditySweepReversalStrategy:
     _lmap = LiquidityMap()
 
     @classmethod
-    def evaluate(cls, df_m5: pd.DataFrame, df_h1: pd.DataFrame | None = None) -> CandidateSignal:
+    def evaluate(
+        cls,
+        df_m5: pd.DataFrame,
+        df_h1: pd.DataFrame | None = None,
+        require_h1_alignment: bool = True,
+    ) -> CandidateSignal:
         close = df_m5["close"].values
         current_price = float(close[-1])
         bar_time = str(df_m5["timestamp"].iloc[-1])
+
+        # Causal H1 Trend Alignment
+        has_h1_context = False
+        h1_trend_bull = False
+        h1_trend_bear = False
+        is_m5_proxy = "h1_source" in df_m5.columns and str(df_m5["h1_source"].iloc[-1]) == "M5_PROXY_240_EMA"
+        if "h1_trend_bias" in df_m5.columns and not is_m5_proxy:
+            has_h1_context = True
+            bias_val = int(df_m5["h1_trend_bias"].iloc[-1])
+            h1_trend_bull = (bias_val == 1)
+            h1_trend_bear = (bias_val == -1)
+        elif df_h1 is not None and len(df_h1) >= 20:
+            has_h1_context = True
+            h1_closed = df_h1.iloc[:-1] if len(df_h1) > 20 else df_h1
+            h1_c = h1_closed["close"].astype(float).values
+            h1_e50 = float(pd.Series(h1_c).ewm(span=50).mean().iloc[-1])
+            h1_trend_bull = float(h1_c[-1]) > h1_e50
+            h1_trend_bear = float(h1_c[-1]) < h1_e50
 
         # 1. Pre-flight Circuit Breaker & Sweep Detection
         events, status_note = cls._lmap.evaluate_sweeps_and_structure(df_m5)
@@ -422,7 +445,11 @@ class LiquiditySweepReversalStrategy:
         lower_wick = min(last_open, current_price) - last_low
 
         # Case A: Bearish Sweep (Buy-Side Liquidity Swept and Rejected -> Enter SHORT)
-        if latest_rejection.sweep_type == "BEARISH_SWEEP" and (upper_wick >= 0.30 * bar_range or current_price < last_open):
+        if (
+            latest_rejection.sweep_type == "BEARISH_SWEEP"
+            and (upper_wick >= 0.30 * bar_range or current_price < last_open)
+            and (not (require_h1_alignment and has_h1_context) or h1_trend_bear)
+        ):
             entry = round(current_price, 2)
             sweep_high = latest_rejection.breach_price
             raw_risk = max(sweep_high - entry + 0.50, 3.50)
@@ -447,7 +474,11 @@ class LiquiditySweepReversalStrategy:
             )
 
         # Case B: Bullish Sweep (Sell-Side Liquidity Swept and Rejected -> Enter LONG)
-        elif latest_rejection.sweep_type == "BULLISH_SWEEP" and (lower_wick >= 0.30 * bar_range or current_price > last_open):
+        elif (
+            latest_rejection.sweep_type == "BULLISH_SWEEP"
+            and (lower_wick >= 0.30 * bar_range or current_price > last_open)
+            and (not (require_h1_alignment and has_h1_context) or h1_trend_bull)
+        ):
             entry = round(current_price, 2)
             sweep_low = latest_rejection.breach_price
             raw_risk = max(entry - sweep_low + 0.50, 3.50)
@@ -526,7 +557,7 @@ class TrendFollowingStrategy:
         cross_up = (prev_ema50 <= prev_ema200) and (ema50 > ema200)
         cross_dn = (prev_ema50 >= prev_ema200) and (ema50 < ema200)
         mom_12 = current_price - float(close[-13])
-        risk_dist = round(max(atr * 2.5, 5.00), 2)
+        risk_dist = round(max(atr * 2.5, current_price * 0.0025), 2)
 
         if (cross_up or (ema50 > ema200 and current_price > ema50 and mom_12 > atr * 0.5)) and float(close[-1]) > float(df["open"].iloc[-1]):
             entry = round(current_price, 2)
@@ -613,8 +644,8 @@ class VWAPReversionStrategy:
         # Bullish VWAP + 200-EMA setup with >= 40% lower rejection wick
         if current_price > vwap and current_price > ema200 and touched_ema50 and (lower_wick >= 0.40 * bar_range) and (current_price > c_open):
             entry = round(current_price, 2)
-            raw_risk = max(entry - c_low + 0.50, 3.50)
-            risk_dist = round(min(raw_risk, 8.50), 2)
+            wick_risk = entry - c_low + 0.50
+            risk_dist = round(min(max(wick_risk, entry * 0.0018), 3.0 * atr), 2)
             sl = round(entry - risk_dist, 2)
             tp1 = round(entry + (risk_dist * 1.8), 2)
             tp2 = round(entry + (risk_dist * 2.8), 2)
@@ -630,8 +661,8 @@ class VWAPReversionStrategy:
         # Bearish VWAP + 200-EMA setup with >= 40% upper rejection wick
         if current_price < vwap and current_price < ema200 and touched_ema50 and (upper_wick >= 0.40 * bar_range) and (current_price < c_open):
             entry = round(current_price, 2)
-            raw_risk = max(c_high - entry + 0.50, 3.50)
-            risk_dist = round(min(raw_risk, 8.50), 2)
+            wick_risk = c_high - entry + 0.50
+            risk_dist = round(min(max(wick_risk, entry * 0.0018), 3.0 * atr), 2)
             sl = round(entry + risk_dist, 2)
             tp1 = round(entry - (risk_dist * 1.8), 2)
             tp2 = round(entry - (risk_dist * 2.8), 2)
@@ -649,5 +680,109 @@ class VWAPReversionStrategy:
             tp1=current_price, tp2=current_price, be_trigger=current_price,
             risk_reward="1:1", risk_pips=0.0, confidence=50.0,
             rationale="No VWAP/50-EMA rejection wick confirmed.", bar_time=bar_time,
+        )
+
+
+class SessionBreakoutContinuationStrategy:
+    """
+    Family 4: With-Trend Session Breakout Continuation (59.0% Empirical Continuation).
+    Triggers during London/NY active windows (07:00-15:00 UTC, excluding trap hours)
+    when price breaks & closes above the prior 12-bar range high with H1 > EMA50 (BUY),
+    or below the prior 12-bar range low with H1 < EMA50 (SELL), confirmed by ATR expansion
+    (bar_range >= 1.1 * ATR).
+    """
+    name = "SESSION_BREAKOUT_CONTINUATION"
+    TRAP_HOURS_UTC = {2, 5, 10, 16, 20, 23}
+
+    @classmethod
+    def evaluate(cls, df: pd.DataFrame, df_h1: pd.DataFrame | None = None) -> CandidateSignal:
+        close = df["close"].astype(float).values
+        open_p = df["open"].astype(float).values
+        high = df["high"].astype(float).values
+        low = df["low"].astype(float).values
+        current_price = float(close[-1])
+        bar_time = str(df["timestamp"].iloc[-1])
+
+        if len(close) < 20:
+            return CandidateSignal(
+                strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+                tp1=current_price, tp2=current_price, be_trigger=current_price,
+                risk_reward="1:1", risk_pips=0.0, confidence=0.0,
+                rationale="Insufficient bars for Session Breakout evaluation.", bar_time=bar_time,
+            )
+
+        ts = pd.to_datetime(df["timestamp"].iloc[-1])
+        hr = int(ts.hour)
+        if not (7 <= hr <= 15) or hr in cls.TRAP_HOURS_UTC:
+            return CandidateSignal(
+                strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+                tp1=current_price, tp2=current_price, be_trigger=current_price,
+                risk_reward="1:1", risk_pips=0.0, confidence=45.0,
+                rationale=f"Outside London/NY breakout window (07-15 UTC ex-trap): {hr:02d}:00 UTC.",
+                bar_time=bar_time,
+            )
+
+        # H1 Trend Alignment (H1 > EMA50 for BUY, H1 < EMA50 for SELL)
+        h1_bull = False
+        h1_bear = False
+        is_m5_proxy = "h1_source" in df.columns and str(df["h1_source"].iloc[-1]) == "M5_PROXY_240_EMA"
+        if "h1_trend_bias" in df.columns and not is_m5_proxy:
+            bias_val = int(df["h1_trend_bias"].iloc[-1])
+            h1_bull = (bias_val == 1)
+            h1_bear = (bias_val == -1)
+        elif df_h1 is not None and len(df_h1) >= 20:
+            h1_closed = df_h1.iloc[:-1] if len(df_h1) > 20 else df_h1
+            h1_c = h1_closed["close"].astype(float).values
+            h1_e50 = float(pd.Series(h1_c).ewm(span=50).mean().iloc[-1])
+            h1_bull = float(h1_c[-1]) > h1_e50
+            h1_bear = float(h1_c[-1]) < h1_e50
+        elif len(close) >= 50:
+            e50 = float(df["ema_50"].iloc[-1]) if "ema_50" in df.columns else float(pd.Series(close).ewm(span=50).mean().iloc[-1])
+            h1_bull = current_price > e50
+            h1_bear = current_price < e50
+
+        tr = np.maximum(high - low, np.maximum(np.abs(high - np.roll(close, 1)), np.abs(low - np.roll(close, 1))))
+        atr = float(df["atr"].iloc[-1]) if "atr" in df.columns else float(pd.Series(tr).rolling(14).mean().iloc[-1])
+        atr = max(atr, 1.0)
+
+        prior_high = float(np.max(high[-13:-1]))
+        prior_low = float(np.min(low[-13:-1]))
+        bar_range = float(high[-1] - low[-1])
+        is_expansion = bar_range >= (1.1 * atr)
+        risk_dist = round(max(atr * 2.0, current_price * 0.0020), 2)
+
+        if h1_bull and is_expansion and current_price > prior_high and current_price > float(open_p[-1]):
+            entry = round(current_price, 2)
+            sl = round(entry - risk_dist, 2)
+            tp1 = round(entry + (risk_dist * 1.8), 2)
+            tp2 = round(entry + (risk_dist * 3.0), 2)
+            be_trig = round(entry + risk_dist, 2)
+            return CandidateSignal(
+                strategy_name=cls.name, action="BUY", entry=entry, sl=sl, tp1=tp1, tp2=tp2,
+                be_trigger=be_trig, risk_reward="1 : 1.8", risk_pips=round(risk_dist * 10.0, 1),
+                confidence=77.0,
+                rationale=f"London/NY Breakout BUY: Close ${entry:.2f} > 12-bar High ${prior_high:.2f} with H1 > EMA50 and {bar_range/atr:.2f}x ATR expansion.",
+                bar_time=bar_time,
+            )
+
+        if h1_bear and is_expansion and current_price < prior_low and current_price < float(open_p[-1]):
+            entry = round(current_price, 2)
+            sl = round(entry + risk_dist, 2)
+            tp1 = round(entry - (risk_dist * 1.8), 2)
+            tp2 = round(entry - (risk_dist * 3.0), 2)
+            be_trig = round(entry - risk_dist, 2)
+            return CandidateSignal(
+                strategy_name=cls.name, action="SELL", entry=entry, sl=sl, tp1=tp1, tp2=tp2,
+                be_trigger=be_trig, risk_reward="1 : 1.8", risk_pips=round(risk_dist * 10.0, 1),
+                confidence=77.0,
+                rationale=f"London/NY Breakout SELL: Close ${entry:.2f} < 12-bar Low ${prior_low:.2f} with H1 < EMA50 and {bar_range/atr:.2f}x ATR expansion.",
+                bar_time=bar_time,
+            )
+
+        return CandidateSignal(
+            strategy_name=cls.name, action="HOLD", entry=current_price, sl=current_price,
+            tp1=current_price, tp2=current_price, be_trigger=current_price,
+            risk_reward="1:1", risk_pips=0.0, confidence=50.0,
+            rationale="No London/NY with-trend ATR expansion breakout.", bar_time=bar_time,
         )
 

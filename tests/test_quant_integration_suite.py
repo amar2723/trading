@@ -795,3 +795,446 @@ def test_broker_partial_tp1_and_tp2_runner(tmp_path):
     assert any("TAKE_PROFIT_2" in e for e in evs2)
     assert pos.ticket not in b.open_positions
     assert b.equity > 1000.0
+
+
+def test_empirical_trap_hour_gate_dow_and_atr_benchmark():
+    # Default RiskGovernor preserves Asian chop shield (00-06 UTC blocked)
+    rg_legacy = RiskGovernor(use_empirical_trap_hours=False)
+    t_01 = datetime(2026, 12, 1, 1, 0, tzinfo=timezone.utc)  # Tuesday 01:00 UTC
+    res_legacy = rg_legacy.review_trade(equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0, session_hour=1, utc_dt=t_01)
+    assert res_legacy.approved is False
+    assert "asian session chop shield" in res_legacy.veto_reason.lower()
+
+    # Empirical Trap-Hour Gate preserves 00, 01, 04, 06 UTC and blocks {2, 5, 10, 16, 20, 23} UTC
+    rg_trap = RiskGovernor(use_empirical_trap_hours=True)
+    for preserved_hr in (0, 1, 4, 6):
+        dt_ok = datetime(2026, 12, 1, preserved_hr, 0, tzinfo=timezone.utc)
+        res = rg_trap.review_trade(equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0, session_hour=preserved_hr, utc_dt=dt_ok)
+        assert res.approved is True, f"Preserved hour {preserved_hr:02d} UTC should be approved"
+
+    for trap_hr in (2, 5, 10, 16, 20, 23):
+        dt_trap = datetime(2026, 12, 1, trap_hr, 0, tzinfo=timezone.utc)
+        res = rg_trap.review_trade(equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0, session_hour=trap_hr, utc_dt=dt_trap)
+        assert res.approved is False, f"Trap hour {trap_hr:02d} UTC should be blocked"
+        assert "trap-hour gate" in res.veto_reason.lower()
+
+    # Friday 0.5x risk scaling
+    t_tue = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+    t_fri = datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc)
+    res_tue = rg_trap.review_trade(equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0, session_hour=9, utc_dt=t_tue)
+    res_fri = rg_trap.review_trade(equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0, session_hour=9, utc_dt=t_fri)
+    assert res_tue.approved is True and res_fri.approved is True
+    assert abs(res_fri.effective_risk_pct - (res_tue.effective_risk_pct * 0.5)) < 1e-3
+
+    # Sunday full block
+    t_sun = datetime(2026, 12, 6, 23, 30, tzinfo=timezone.utc)
+    res_sun = rg_trap.review_trade(equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0, session_hour=23, utc_dt=t_sun)
+    assert res_sun.approved is False
+
+    # Dynamic timeframe-matched atr_benchmark override
+    res_h1_bench = rg_trap.review_trade(
+        equity=5000.0, stop_dist_usd=10.0, current_spread_pips=20.0,
+        session_hour=9, utc_dt=t_tue, atr_current=15.0, atr_benchmark=15.0,
+    )
+    assert res_h1_bench.approved is True
+    assert res_h1_bench.k_vol == 1.0
+
+
+def test_broker_36h_time_stop(tmp_path):
+    b = OctaBrokerAdapter(
+        initial_demo_equity=5000.0,
+        mode="SHADOW_DEMO",
+        csv_file=tmp_path / "trades.csv",
+        ledger_file=tmp_path / "ledger.csv",
+    )
+    pos = b.execute_order(
+        side="BUY", lots=0.02, current_price=3600.0,
+        sl=3580.0, tp1=3640.0, tp2=3670.0, max_hold_hours=36.0,
+    )
+    assert pos is not None
+    assert pos.max_hold_hours == 36.0
+
+    open_dt = datetime.strptime(pos.open_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    # At 12h elapsed: position stays open
+    evs_12h = b.on_tick(high=3605.0, low=3595.0, close=3602.0, now_utc=open_dt + timedelta(hours=12))
+    assert pos.ticket in b.open_positions
+    assert len(evs_12h) == 0
+
+    # At 36.5h elapsed: position auto-closes with TIME_STOP_36H
+    evs_36h = b.on_tick(high=3608.0, low=3598.0, close=3606.0, now_utc=open_dt + timedelta(hours=36, minutes=30))
+    assert pos.ticket not in b.open_positions
+    assert len(b.closed_positions) == 1
+    assert b.closed_positions[0].close_reason == "TIME_STOP_36H"
+    assert any("TIME_STOP_36H" in e for e in evs_36h)
+
+
+def test_session_breakout_continuation_strategy():
+    from src.strategies.benchmark_strategies import SessionBreakoutContinuationStrategy
+
+    n = 30
+    # Ends at 08:00 UTC (valid London breakout hour, not in trap hours)
+    dates = pd.date_range("2026-12-01 08:00:00", periods=n, freq="1h")
+    # Shift so last bar is 2026-12-02 08:00:00 (08:00 UTC)
+    dates = pd.date_range(end="2026-12-02 08:00:00", periods=n, freq="1h")
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": [3600.0] * (n - 1) + [3601.0],
+        "high": [3603.0] * (n - 1) + [3612.0],
+        "low": [3598.0] * (n - 1) + [3600.0],
+        "close": [3601.0] * (n - 1) + [3611.0],
+        "atr": [5.0] * n,
+        "h1_trend_bias": [1] * n,
+    })
+    sig = SessionBreakoutContinuationStrategy.evaluate(df)
+    assert sig.action == "BUY"
+    assert sig.strategy_name == "SESSION_BREAKOUT_CONTINUATION"
+    assert sig.sl < sig.entry < sig.tp1 < sig.tp2
+
+    # Trap hour 10:00 UTC -> must HOLD
+    df_trap = df.copy()
+    df_trap["timestamp"] = pd.date_range(end="2026-12-02 10:00:00", periods=n, freq="1h")
+    sig_trap = SessionBreakoutContinuationStrategy.evaluate(df_trap)
+    assert sig_trap.action == "HOLD"
+
+
+def test_m15_resampling_and_edge_throttle(tmp_path):
+    from scripts.autonomous_live_trader import resample_m5_to_m15, get_strategy_edge_throttle
+    from src.signal_journal import SignalJournal
+
+    dates_m5 = pd.date_range("2026-12-01 08:00:00", periods=12, freq="5min")
+    df_m5 = pd.DataFrame({
+        "timestamp": dates_m5,
+        "open": [3600.0 + i for i in range(12)],
+        "high": [3602.0 + i for i in range(12)],
+        "low": [3599.0 + i for i in range(12)],
+        "close": [3601.0 + i for i in range(12)],
+        "tick_volume": [100.0] * 12,
+        "data_source": ["BROKER_MT5_SPOT"] * 12,
+        "is_broker_spot": [True] * 12,
+    })
+    df_m15 = resample_m5_to_m15(df_m5)
+    assert len(df_m15) == 4
+    assert df_m15["open"].iloc[0] == 3600.0
+    assert df_m15["high"].iloc[0] == 3604.0
+    assert df_m15["low"].iloc[0] == 3599.0
+    assert df_m15["close"].iloc[0] == 3603.0
+    assert df_m15["tick_volume"].iloc[0] == 300.0
+    assert df_m15["data_source"].iloc[-1] == "BROKER_MT5_SPOT"
+
+    # Edge throttle: 6 consecutive -1.0R losses -> 0.5x throttle
+    j_path = tmp_path / "signal_journal.jsonl"
+    sj = SignalJournal(journal_file=j_path)
+    for idx in range(6):
+        sid = sj.log_signal_decision(
+            strategy_name="VWAP_EMA_PULLBACK", action="BUY", entry=3600.0, sl=3595.0,
+            tp1=3609.0, tp2=3615.0, risk_pips=50.0, predicted_win_prob=0.6,
+            expected_R=0.2, ml_decision="TAKE", risk_approved=True, risk_lot_size=0.05, risk_usd=25.0,
+        )
+        sj.log_trade_resolution(signal_id=sid, outcome="LOSS", exit_price=3595.0, net_pnl_usd=-25.0, net_R=-1.0)
+    assert get_strategy_edge_throttle("VWAP_EMA_PULLBACK", journal_path=j_path) == 0.5
+    assert get_strategy_edge_throttle("TREND_FOLLOWING_CTA", journal_path=j_path) == 1.0
+
+
+def test_h1_aligned_liquidity_sweep_strategy():
+    from src.strategies.benchmark_strategies import LiquiditySweepReversalStrategy
+    from src.liquidity_map import LiquidityMap
+    from tests.test_liquidity_map import _generate_synthetic_multiday_candles
+
+    df = _generate_synthetic_multiday_candles()
+    levels = LiquidityMap().compute_session_levels(df)
+    asia_high = next(lvl for lvl in levels if lvl.level_id.startswith("ASIA_HIGH"))
+    last_idx = len(df) - 1
+
+    # Construct confirmed bearish sweep of ASIA_HIGH
+    df.loc[last_idx - 1, "high"] = asia_high.price + 3.0
+    df.loc[last_idx - 1, "close"] = asia_high.price - 1.0
+    df.loc[last_idx - 1, "open"] = asia_high.price - 2.0
+    df.loc[last_idx, "open"] = asia_high.price - 1.0
+    df.loc[last_idx, "close"] = asia_high.price - 3.5
+    df.loc[last_idx, "high"] = asia_high.price - 0.5
+    df.loc[last_idx, "low"] = asia_high.price - 4.0
+
+    # H1 bearish (-1) aligns with bearish sweep SELL
+    df_bear_h1 = df.copy()
+    df_bear_h1["h1_trend_bias"] = -1
+    sig_aligned = LiquiditySweepReversalStrategy.evaluate(df_bear_h1, require_h1_alignment=True)
+    assert sig_aligned.action == "SELL"
+
+    # H1 bullish (+1) blocks counter-trend bearish sweep when require_h1_alignment=True
+    df_bull_h1 = df.copy()
+    df_bull_h1["h1_trend_bias"] = 1
+    sig_counter = LiquiditySweepReversalStrategy.evaluate(df_bull_h1, require_h1_alignment=True)
+    assert sig_counter.action == "HOLD"
+
+    # Counter-trend sweep allowed when require_h1_alignment=False
+    sig_unaligned_allowed = LiquiditySweepReversalStrategy.evaluate(df_bull_h1, require_h1_alignment=False)
+    assert sig_unaligned_allowed.action == "SELL"
+
+
+def test_session_breakout_ignores_m5_proxy_bias_and_uses_h1_ema50():
+    from src.strategies.benchmark_strategies import SessionBreakoutContinuationStrategy
+
+    n = 55
+    dates = pd.date_range(end="2026-12-02 08:00:00", periods=n, freq="1h")
+    # Price is above ema_50 (3605 > 3600), so H1 > EMA50 is bullish,
+    # even though M5_PROXY_240_EMA h1_trend_bias is -1.
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": [3600.0] * (n - 1) + [3601.0],
+        "high": [3603.0] * (n - 1) + [3612.0],
+        "low": [3598.0] * (n - 1) + [3600.0],
+        "close": [3601.0] * (n - 1) + [3611.0],
+        "atr": [5.0] * n,
+        "ema_50": [3600.0] * n,
+        "h1_trend_bias": [-1] * n,
+        "h1_source": ["M5_PROXY_240_EMA"] * n,
+    })
+    sig = SessionBreakoutContinuationStrategy.evaluate(df)
+    assert sig.action == "BUY"
+
+
+def test_analyze_with_6_master_upgrades_end_to_end_cta_priority(monkeypatch):
+    from unittest.mock import patch
+    from scripts.autonomous_live_trader import analyze_with_6_master_upgrades, ProductionRuntimeManager, _H1_CACHE
+
+    _H1_CACHE["timestamp"] = 0.0
+    _H1_CACHE["df"] = None
+
+    # Construct 260 M5 bars and 220 H1 bars in a strong bullish H1 trend
+    n_h1 = 220
+    h1_dates = pd.date_range(end="2026-12-02 08:00:00", periods=n_h1, freq="1h")
+    h1_closes = [3500.0 + i * 1.2 for i in range(n_h1)]
+    df_h1 = pd.DataFrame({
+        "timestamp": h1_dates,
+        "open": [c - 2.0 for c in h1_closes],
+        "high": [c + 4.0 for c in h1_closes],
+        "low": [c - 3.0 for c in h1_closes],
+        "close": h1_closes,
+        "tick_volume": [500.0] * n_h1,
+        "data_source": ["BROKER_MT5_SPOT"] * n_h1,
+        "is_broker_spot": [True] * n_h1,
+    })
+
+    n_m5 = 260
+    m5_dates = pd.date_range(end="2026-12-02 08:00:00", periods=n_m5, freq="5min")
+    m5_closes = [h1_closes[-1] - 10.0 + i * 0.04 for i in range(n_m5)]
+    df_m5 = pd.DataFrame({
+        "timestamp": m5_dates,
+        "open": [c - 0.5 for c in m5_closes],
+        "high": [c + 1.0 for c in m5_closes],
+        "low": [c - 1.0 for c in m5_closes],
+        "close": m5_closes,
+        "tick_volume": [100.0] * n_m5,
+        "data_source": ["BROKER_MT5_SPOT"] * n_m5,
+        "is_broker_spot": [True] * n_m5,
+    })
+
+    mgr = ProductionRuntimeManager()
+    with patch("scripts.autonomous_live_trader.fetch_live_candles", return_value=df_h1):
+        res = analyze_with_6_master_upgrades(df_m5, mgr)
+
+    assert res["strategy"] == "TREND_FOLLOWING_CTA"
+    assert res["action"] == "BUY"
+    assert res["max_hold_hours"] == 36.0
+    assert res["ml_decision"] == "TAKE"
+
+
+def test_approved_timeframe_alignment_and_vwap_gate(monkeypatch):
+    from unittest.mock import patch
+    from scripts.autonomous_live_trader import analyze_with_6_master_upgrades, ProductionRuntimeManager, _H1_CACHE
+    from src.strategies.benchmark_strategies import (
+        CandidateSignal,
+        TrendFollowingStrategy,
+        SessionBreakoutContinuationStrategy,
+        LiquiditySweepReversalStrategy,
+        VWAPReversionStrategy,
+    )
+    from src.feature_pipeline import compute_indicator_dataframe
+    from scripts.autonomous_live_trader import resample_m5_to_m15
+
+    _H1_CACHE["timestamp"] = 0.0
+    _H1_CACHE["df"] = None
+
+    n_h1 = 220
+    h1_dates = pd.date_range(end="2026-12-02 08:00:00", periods=n_h1, freq="1h")
+    h1_closes = [3500.0 + i * 0.5 for i in range(n_h1)]
+    df_h1 = pd.DataFrame({
+        "timestamp": h1_dates,
+        "open": [c - 1.0 for c in h1_closes],
+        "high": [c + 2.0 for c in h1_closes],
+        "low": [c - 2.0 for c in h1_closes],
+        "close": h1_closes,
+        "tick_volume": [500.0] * n_h1,
+        "data_source": ["BROKER_MT5_SPOT"] * n_h1,
+        "is_broker_spot": [True] * n_h1,
+    })
+
+    # 260 M5 bars -> ~86 M15 bars (>= 55)
+    n_m5 = 260
+    m5_dates = pd.date_range(end="2026-12-02 08:00:00", periods=n_m5, freq="5min")
+    m5_closes = [h1_closes[-1] - 5.0 + i * 0.02 for i in range(n_m5)]
+    df_m5 = pd.DataFrame({
+        "timestamp": m5_dates,
+        "open": [c - 0.5 for c in m5_closes],
+        "high": [c + 1.5 for c in m5_closes],
+        "low": [c - 1.0 for c in m5_closes],
+        "close": m5_closes,
+        "tick_volume": [100.0] * n_m5,
+        "data_source": ["BROKER_MT5_SPOT"] * n_m5,
+        "is_broker_spot": [True] * n_m5,
+    })
+
+    df_m15_expected = compute_indicator_dataframe(resample_m5_to_m15(df_m5), df_h1=df_h1)
+    expected_m15_atr = float(df_m15_expected["atr"].iloc[-1])
+    current_price = float(df_m5["close"].iloc[-1])
+    expected_m15_bench = round(current_price * 0.0018, 4)
+
+    hold_sig = lambda name: CandidateSignal(
+        strategy_name=name, action="HOLD", entry=current_price, sl=current_price,
+        tp1=current_price, tp2=current_price, be_trigger=current_price,
+        risk_reward="1:1", risk_pips=0.0, confidence=50.0, rationale="HOLD", bar_time="2026-12-02 08:00:00",
+    )
+    breakout_buy = CandidateSignal(
+        strategy_name="SESSION_BREAKOUT_CONTINUATION", action="BUY",
+        entry=current_price, sl=current_price - 5.0, tp1=current_price + 8.0,
+        tp2=current_price + 12.0, be_trigger=current_price + 2.0,
+        risk_reward="1:1.6", risk_pips=50.0, confidence=75.0, rationale="M15 Breakout",
+        bar_time="2026-12-02 08:00:00",
+    )
+
+    captured = {"breakout_len": None, "sweep_len": None, "vwap_called": False, "review_calls": []}
+
+    def fake_breakout(df_arg, df_h1_arg=None):
+        captured["breakout_len"] = len(df_arg)
+        return breakout_buy
+
+    def fake_sweep(df_arg, df_h1_arg=None, require_h1_alignment=True):
+        captured["sweep_len"] = len(df_arg)
+        return hold_sig("LIQUIDITY_SWEEP_REVERSAL")
+
+    def fake_vwap(df_arg, df_h1_arg=None):
+        captured["vwap_called"] = True
+        return hold_sig("VWAP_EMA_PULLBACK")
+
+    mgr = ProductionRuntimeManager()
+    monkeypatch.delenv("ENABLE_M15_VWAP", raising=False)
+
+    from scripts import autonomous_live_trader as alt
+    orig_review = alt.risk_governor.review_trade
+
+    def spy_review(*args, **kwargs):
+        captured["review_calls"].append(kwargs)
+        return orig_review(*args, **kwargs)
+
+    with patch("scripts.autonomous_live_trader.fetch_live_candles", return_value=df_h1), \
+         patch.object(TrendFollowingStrategy, "evaluate", return_value=hold_sig("TREND_FOLLOWING_CTA")), \
+         patch.object(SessionBreakoutContinuationStrategy, "evaluate", side_effect=fake_breakout), \
+         patch.object(LiquiditySweepReversalStrategy, "evaluate", side_effect=fake_sweep), \
+         patch.object(VWAPReversionStrategy, "evaluate", side_effect=fake_vwap), \
+         patch.object(alt.risk_governor, "review_trade", side_effect=spy_review):
+        res = analyze_with_6_master_upgrades(df_m5, mgr)
+
+    assert res["strategy"] == "SESSION_BREAKOUT_CONTINUATION"
+    assert captured["breakout_len"] == len(df_m15_expected)
+    assert captured["sweep_len"] == len(df_m15_expected)
+    assert captured["vwap_called"] is False
+    assert len(captured["review_calls"]) >= 1
+    assert captured["review_calls"][0]["atr_current"] == pytest.approx(expected_m15_atr, rel=1e-5)
+    assert captured["review_calls"][0]["atr_benchmark"] == pytest.approx(expected_m15_bench, rel=1e-5)
+
+    # Now enable ENABLE_M15_VWAP=1 and use < 20 M15 bars (30 M5 bars -> 10 M15 bars) to test sweep fallback to M5
+    # and verify SessionBreakoutContinuationStrategy is NOT evaluated on unapproved M5 bars
+    monkeypatch.setenv("ENABLE_M15_VWAP", "1")
+    captured["vwap_called"] = False
+    captured["sweep_len"] = None
+    captured["breakout_len"] = None
+    df_m5_short = df_m5.iloc[-30:].reset_index(drop=True)
+    with patch("scripts.autonomous_live_trader.fetch_live_candles", return_value=df_h1), \
+         patch.object(TrendFollowingStrategy, "evaluate", return_value=hold_sig("TREND_FOLLOWING_CTA")), \
+         patch.object(SessionBreakoutContinuationStrategy, "evaluate", side_effect=fake_breakout), \
+         patch.object(LiquiditySweepReversalStrategy, "evaluate", side_effect=fake_sweep), \
+         patch.object(VWAPReversionStrategy, "evaluate", side_effect=fake_vwap):
+        analyze_with_6_master_upgrades(df_m5_short, mgr)
+    assert captured["breakout_len"] is None  # not evaluated on M5 when < 20 M15 bars
+    assert captured["sweep_len"] == 30  # fell back to M5 df_proc
+    assert captured["vwap_called"] is False  # < 55 M15 bars
+
+    # With >= 55 M15 bars and ENABLE_M15_VWAP=1, VWAPReversionStrategy IS called
+    with patch("scripts.autonomous_live_trader.fetch_live_candles", return_value=df_h1), \
+         patch.object(TrendFollowingStrategy, "evaluate", return_value=hold_sig("TREND_FOLLOWING_CTA")), \
+         patch.object(SessionBreakoutContinuationStrategy, "evaluate", side_effect=fake_breakout), \
+         patch.object(LiquiditySweepReversalStrategy, "evaluate", side_effect=fake_sweep), \
+         patch.object(VWAPReversionStrategy, "evaluate", side_effect=fake_vwap):
+        analyze_with_6_master_upgrades(df_m5, mgr)
+    assert captured["vwap_called"] is True
+
+
+def test_m15_session_breakout_and_sweep_end_to_end_unmocked(monkeypatch):
+    """End-to-end test without mocking strategy evaluate(): verifies real M15 resampling + risk_governor ATR benchmark."""
+    from unittest.mock import patch
+    from scripts.autonomous_live_trader import analyze_with_6_master_upgrades, ProductionRuntimeManager, _H1_CACHE
+    from scripts import autonomous_live_trader as alt
+
+    _H1_CACHE["timestamp"] = 0.0
+    _H1_CACHE["df"] = None
+    monkeypatch.delenv("ENABLE_M15_VWAP", raising=False)
+    monkeypatch.setenv("ENABLE_H1_CTA_SIGNALS", "0")
+
+    # Bullish H1 trend
+    n_h1 = 220
+    h1_dates = pd.date_range(end="2026-12-02 08:00:00", periods=n_h1, freq="1h")
+    h1_closes = [3400.0 + i * 0.6 for i in range(n_h1)]
+    df_h1 = pd.DataFrame({
+        "timestamp": h1_dates,
+        "open": [c - 0.8 for c in h1_closes],
+        "high": [c + 1.5 for c in h1_closes],
+        "low": [c - 1.5 for c in h1_closes],
+        "close": h1_closes,
+        "tick_volume": [500.0] * n_h1,
+        "data_source": ["BROKER_MT5_SPOT"] * n_h1,
+        "is_broker_spot": [True] * n_h1,
+    })
+
+    # 90 M5 bars ending at 08:10 UTC (London non-trap hour 08), with strong M15 expansion breakout on the last M15 bar
+    n_m5 = 90
+    m5_dates = pd.date_range(end="2026-12-02 08:10:00", periods=n_m5, freq="5min")
+    base = h1_closes[-1]
+    opens = [base] * n_m5
+    highs = [base + 1.5] * n_m5
+    lows = [base - 1.5] * n_m5
+    closes = [base + 0.2] * n_m5
+    # Last 3 M5 bars form the 08:00-08:15 M15 bar with big bullish expansion above prior 12-bar M15 high
+    opens[-3], highs[-3], lows[-3], closes[-3] = base, base + 4.0, base - 0.5, base + 3.5
+    opens[-2], highs[-2], lows[-2], closes[-2] = base + 3.5, base + 8.0, base + 3.0, base + 7.5
+    opens[-1], highs[-1], lows[-1], closes[-1] = base + 7.5, base + 12.0, base + 7.0, base + 11.5
+
+    df_m5 = pd.DataFrame({
+        "timestamp": m5_dates,
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "tick_volume": [120.0] * n_m5,
+        "data_source": ["BROKER_MT5_SPOT"] * n_m5,
+        "is_broker_spot": [True] * n_m5,
+    })
+
+    review_calls = []
+    orig_review = alt.risk_governor.review_trade
+
+    def spy_review(*args, **kwargs):
+        review_calls.append(kwargs)
+        return orig_review(*args, **kwargs)
+
+    mgr = ProductionRuntimeManager()
+    with patch("scripts.autonomous_live_trader.fetch_live_candles", return_value=df_h1), \
+         patch.object(alt.risk_governor, "review_trade", side_effect=spy_review):
+        res = analyze_with_6_master_upgrades(df_m5, mgr)
+
+    assert res["strategy"] == "SESSION_BREAKOUT_CONTINUATION"
+    assert res["action"] == "BUY"
+    assert len(review_calls) >= 1
+    assert review_calls[0]["atr_benchmark"] == pytest.approx(round(closes[-1] * 0.0018, 4), rel=1e-5)
+    assert review_calls[0]["atr_current"] > 0
+
+
