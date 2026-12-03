@@ -49,6 +49,7 @@ from src.signal_journal import SignalJournal
 from src.broker_adapter import OctaBrokerAdapter
 from src.macro_compass import MacroCompass, MacroSnapshot
 from src.realtime.economic_calendar import NewsCalendarFilter, NewsStatus
+from src.realtime.live_news_feed import LiveNewsFeed, LiveNewsSnapshot
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -71,6 +72,7 @@ AUDIT_LOG_FILE = ROOT / "reports/live_predictions_audit.jsonl"
 meta_filter = MLMetaFilter()
 macro_compass = MacroCompass()
 news_filter = NewsCalendarFilter()
+live_news_feed = LiveNewsFeed()
 risk_governor = RiskGovernor(
     max_risk_pct=1.0,
     max_spread_pips=35.0,
@@ -360,6 +362,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             "why": "• Live market candle feed temporarily reconnecting. Capital preserved safely.",
             "macro_snapshot": None,
             "news_status": None,
+            "live_news": None,
             "watchlist": {},
         }
 
@@ -484,9 +487,10 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         except Exception as vwap_err:
             logger.debug("M15 VWAP evaluation note: %s", vwap_err)
 
-    # JPMorgan Institutional Pillar 1 & 2: Macro Compass & Economic Calendar
+    # JPMorgan Institutional Pillar 1 & 2: Macro Compass, Economic Calendar & Live Breaking Headlines
     macro_snap = macro_compass.get_snapshot()
     news_status = news_filter.get_news_status()
+    live_news = live_news_feed.get_live_news()
 
     # User Preference: SWEEP_ONLY_MODE (Set SWEEP_ONLY_MODE=1 to trade ONLY verified post-liquidity sweeps)
     sweep_only_mode = os.environ.get("SWEEP_ONLY_MODE", "0") == "1"
@@ -793,6 +797,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         "watchlist": watchlist,
         "macro_snapshot": macro_snap,
         "news_status": news_status,
+        "live_news": live_news,
         "htf_levels": watchlist.get("htf_levels", {}),
         "max_hold_hours": max_hold_hours,
         "predictive_signal": predictive_signal,
@@ -881,9 +886,14 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
         )
 
     news_status = setup.get("news_status")
+    live_news = setup.get("live_news")
     news_section = ""
     if news_status:
-        news_section = f"{news_status.summary}\n\n"
+        news_section = f"{news_status.summary}\n"
+    if live_news and getattr(live_news, "headlines", None):
+        news_section += f"{live_news.summary}\n"
+    if news_section:
+        news_section += "\n"
 
     wl_section = (
         f"🎯 *INSTITUTIONAL LIQUIDITY MAP & TIMING FORECAST*:\n"
@@ -1079,15 +1089,25 @@ def format_macro_card(snapshot: MacroSnapshot | None) -> str:
     )
 
 
-def format_news_card(news_status: NewsStatus | None) -> str:
+def format_news_card(news_status: NewsStatus | None, live_news: LiveNewsSnapshot | None = None) -> str:
     if not news_status:
         return "📅 *Economic Calendar*: Data currently unavailable."
     events_str = ""
     if news_status.upcoming_events_today:
         for ev in news_status.upcoming_events_today:
-            events_str += f"• `{ev.get('time_utc', 'N/A')} UTC` — *{ev.get('event', 'USD Event')}* (Impact: `{ev.get('impact', 'HIGH')}`)\n"
+            ev_name = ev.get("title") or ev.get("event") or "USD Event"
+            t_utc = ev.get("time_utc", "N/A")
+            t_ist = ev.get("time_ist", "")
+            time_lbl = f"{t_utc} / {t_ist}" if t_ist else t_utc
+            events_str += f"• `{time_lbl}` — *{ev_name}* (Impact: `{ev.get('impact', 'High')}`)\n"
     else:
         events_str = "• No high-impact USD economic events scheduled for today.\n"
+
+    headlines_str = ""
+    if live_news and live_news.headlines:
+        headlines_str = f"\n\n📰 *LIVE BREAKING HEADLINES* (`{live_news.source_used}` | Bias: `{live_news.gold_bias}`):\n"
+        for h in live_news.headlines[:5]:
+            headlines_str += f"• `{h.published_ist}` [{h.sentiment}] *{h.source}*: {h.title[:100]}\n"
 
     status_icon = "🔴 BLACKOUT ACTIVE" if news_status.is_locked else "🟢 CLEAR TO TRADE"
     return (
@@ -1096,7 +1116,8 @@ def format_news_card(news_status: NewsStatus | None) -> str:
         f"• 🛡️ *Blackout Gate*: *{status_icon}*\n"
         f"• 📋 *Verdict*: {news_status.reason}\n\n"
         f"🕒 *Scheduled High-Impact USD Events*:\n"
-        f"{events_str}\n"
+        f"{events_str}"
+        f"{headlines_str}\n"
         f"🛡️ *Rule*: Strict stand-down 30m before and 30m after Tier-1 events (CPI, NFP, FOMC)."
     )
 
@@ -1285,7 +1306,7 @@ def run_24_7_service():
                                 elif c_data == "cmd_macro":
                                     robust_send_telegram(token, u_chat, format_macro_card(setup.get("macro_snapshot")), reply_markup=get_institutional_keyboard())
                                 elif c_data == "cmd_news":
-                                    robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status")), reply_markup=get_institutional_keyboard())
+                                    robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status"), setup.get("live_news")), reply_markup=get_institutional_keyboard())
                                 elif c_data == "cmd_pnl":
                                     robust_send_telegram(token, u_chat, format_pnl_card(broker, mgr), reply_markup=get_institutional_keyboard())
                                 continue
@@ -1337,7 +1358,7 @@ def run_24_7_service():
                             elif text.startswith("/news"):
                                 df = get_fast_m5()
                                 setup = analyze_with_6_master_upgrades(df, mgr)
-                                robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status")), reply_markup=get_institutional_keyboard())
+                                robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status"), setup.get("live_news")), reply_markup=get_institutional_keyboard())
 
                             elif text.startswith("/liquidity"):
                                 df = get_fast_m5()

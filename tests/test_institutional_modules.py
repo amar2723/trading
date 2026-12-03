@@ -305,3 +305,62 @@ def test_news_lockout_veto():
     )
     assert app.approved is False
     assert "RED-FOLDER NEWS BLACKOUT" in app.veto_reason
+
+
+# =========================================================================
+# 5. Live Breaking News Feed Tests
+# =========================================================================
+
+def test_live_news_feed_parsing_and_bias():
+    """Tests UTC/IST timestamp conversion, deduplication, Gold bias, and shock alert."""
+    from src.realtime.live_news_feed import LiveNewsFeed
+
+    feed = LiveNewsFeed(cache_minutes=10, max_items=5)
+    now_utc = datetime(2026, 12, 3, 17, 30, tzinfo=timezone.utc)
+    raw = [
+        (
+            datetime(2026, 12, 3, 17, 15, tzinfo=timezone.utc),
+            "Gold surges on dovish Federal Reserve rate cut bets",
+            "Reuters",
+            "https://example.com/1",
+        ),
+        (
+            datetime(2026, 12, 3, 17, 15, tzinfo=timezone.utc),
+            "Gold surges on dovish Federal Reserve rate cut bets",
+            "DuplicateSource",
+            "https://example.com/dup",
+        ),
+        (
+            datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc),
+            "Safe-haven demand lifts gold as dollar falls",
+            "FXStreet",
+            "https://example.com/2",
+        ),
+    ]
+    snap = feed.parse_raw_articles(raw, now_utc=now_utc, source_used="RSS_AGGREGATOR")
+    assert snap.gold_bias == "BULLISH"
+    assert snap.risk_alert is True
+    assert len(snap.headlines) == 2
+    assert snap.headlines[0].published_utc == "2026-12-03 17:15 UTC"
+    assert snap.headlines[0].published_ist == "2026-12-03 22:45 IST"
+    assert snap.headlines[0].sentiment == "BULLISH_GOLD"
+
+
+def test_live_news_feed_bearish_bias():
+    """Tests bearish Gold classification when hawkish/dollar-strength cues dominate."""
+    from src.realtime.live_news_feed import LiveNewsFeed
+
+    feed = LiveNewsFeed(cache_minutes=10, max_items=5)
+    now_utc = datetime(2026, 12, 3, 17, 30, tzinfo=timezone.utc)
+    raw = [
+        (
+            datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc),
+            "Gold falls as dollar strengthens on hawkish Fed outlook",
+            "FXStreet",
+            "https://example.com/3",
+        ),
+    ]
+    snap = feed.parse_raw_articles(raw, now_utc=now_utc, source_used="RSS_AGGREGATOR")
+    assert snap.gold_bias == "BEARISH"
+    assert snap.risk_alert is False
+    assert snap.headlines[0].sentiment == "BEARISH_GOLD"
