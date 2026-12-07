@@ -52,7 +52,7 @@ from src.macro_compass import MacroCompass, MacroSnapshot
 from src.realtime.economic_calendar import NewsCalendarFilter, NewsStatus
 from src.realtime.live_news_feed import LiveNewsFeed, LiveNewsSnapshot
 from src.session_windows import classify_session_window
-from src.confirmation_pipeline import evaluate_8_gates, check_h1_cta_momentum
+from src.confirmation_pipeline import evaluate_8_gates, check_h1_cta_momentum, compute_gate5_min_exp_R
 from src.strategies.bos_retest_fsm import BOSRetestFSM, resample_h1_to_h4
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -898,16 +898,12 @@ def analyze_with_6_master_upgrades(
     wall_win_info = classify_session_window(now_utc_dt, strategy_name=active_strategy if action != "HOLD" else None, is_broker_spot=(is_broker_spot and data_source == "BROKER_MT5_SPOT")) if os.environ.get("GATE1_CHECK_WALL_UTC", "1") == "1" else bar_win_info
     caution_floor_R = max(bar_win_info["min_caution_floor_R"], wall_win_info["min_caution_floor_R"])
 
-    min_exp_R = 0.15
-    if action == "BUY" and macro_snap.concordance_score <= -0.25:
-        min_exp_R = 0.40  # DXY/Yields headwind against Gold
-    elif action == "SELL" and macro_snap.concordance_score >= 0.25:
-        min_exp_R = 0.40  # DXY/Yields tailwind supporting Gold (opposing short)
-    if not getattr(macro_snap, "is_live", False):
-        min_exp_R = max(min_exp_R, 0.25)
-    min_exp_R = max(min_exp_R, caution_floor_R)
-    if (action == "BUY" and macro_snap.concordance_score <= -0.25) or (action == "SELL" and macro_snap.concordance_score >= 0.25):
-        min_exp_R = max(min_exp_R, 0.40)
+    min_exp_R = compute_gate5_min_exp_R(
+        action=action,
+        macro_snap=macro_snap,
+        min_caution_floor_R=caution_floor_R,
+        live_news=live_news,
+    )
 
     cand_rr = (abs(tp1 - entry) / max(risk_dist, 0.50)) if (action != "HOLD" and risk_dist > 0) else 1.5
     allow_cta_bypass = os.environ.get("ALLOW_CTA_ML_BYPASS", "0") == "1"
@@ -1055,16 +1051,12 @@ def analyze_with_6_master_upgrades(
         p_wall_win = classify_session_window(now_utc_dt, strategy_name=chosen_sig.strategy_name, is_broker_spot=False) if os.environ.get("GATE1_CHECK_WALL_UTC", "1") == "1" else p_bar_win
         p_caution_floor = max(p_bar_win["min_caution_floor_R"], p_wall_win["min_caution_floor_R"])
 
-        p_min_exp_R = 0.15
-        if chosen_sig.action == "BUY" and macro_snap.concordance_score <= -0.25:
-            p_min_exp_R = 0.40
-        elif chosen_sig.action == "SELL" and macro_snap.concordance_score >= 0.25:
-            p_min_exp_R = 0.40
-        if not getattr(macro_snap, "is_live", False):
-            p_min_exp_R = max(p_min_exp_R, 0.25)
-        p_min_exp_R = max(p_min_exp_R, p_caution_floor)
-        if (chosen_sig.action == "BUY" and macro_snap.concordance_score <= -0.25) or (chosen_sig.action == "SELL" and macro_snap.concordance_score >= 0.25):
-            p_min_exp_R = max(p_min_exp_R, 0.40)
+        p_min_exp_R = compute_gate5_min_exp_R(
+            action=chosen_sig.action,
+            macro_snap=macro_snap,
+            min_caution_floor_R=p_caution_floor,
+            live_news=live_news,
+        )
 
         p_rr = abs(chosen_sig.tp1 - chosen_sig.entry) / max(p_risk_dist, 0.50)
         p_cta_mom_ok, _ = check_h1_cta_momentum(df_h1_proc) if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else (True, "")

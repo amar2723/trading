@@ -130,3 +130,15 @@ def test_8_gate_pipeline_confirmed_and_veto_codes():
     assert res_kill["confirmed"] is False
     assert res_kill["failed_gate"] == "GATE_7_RISK"
     assert res_kill["veto_reason_code"] == "KILL_SWITCH_ACTIVE"
+
+
+def test_gate5_opposing_news_bias_escalates_hurdle():
+    from src.confirmation_pipeline import compute_gate5_min_exp_R
+
+    macro_ok = SimpleNamespace(concordance_score=0.05, is_live=True)
+    bearish_news = SimpleNamespace(gold_bias="BEARISH", risk_alert=False)
+    bullish_news = SimpleNamespace(gold_bias="BULLISH", risk_alert=False)
+
+    assert compute_gate5_min_exp_R("BUY", macro_ok, live_news=bullish_news) == 0.15
+    assert compute_gate5_min_exp_R("BUY", macro_ok, live_news=bearish_news) == 0.30
+    assert compute_gate5_min_exp_R("SELL", macro_ok, live_news=bullish_news) == 0.30

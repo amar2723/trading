@@ -41,6 +41,33 @@ def resolve_tau_spread(tf: str, spread_mult: float = 1.0) -> float:
     return base * max(0.1, float(spread_mult))
 
 
+def compute_gate5_min_exp_R(
+    action: str,
+    macro_snap: Any,
+    min_caution_floor_R: float = 0.15,
+    live_news: Any = None,
+) -> float:
+    """Compute Gate 5 expected-R hurdle combining MacroCompass, caution floor, and breaking news bias."""
+    min_exp_R = 0.15
+    macro_score = float(getattr(macro_snap, "concordance_score", 0.0)) if macro_snap is not None else 0.0
+    macro_live = bool(getattr(macro_snap, "is_live", False)) if macro_snap is not None else False
+
+    if (action == "BUY" and macro_score <= -0.25) or (action == "SELL" and macro_score >= 0.25):
+        min_exp_R = 0.40
+    if not macro_live:
+        min_exp_R = max(min_exp_R, 0.25)
+
+    if os.environ.get("GATE5_NEWS_BIAS_HURDLE", "1") == "1" and live_news is not None:
+        news_bias = str(getattr(live_news, "gold_bias", "NEUTRAL")).upper()
+        if (action == "BUY" and news_bias == "BEARISH") or (action == "SELL" and news_bias == "BULLISH"):
+            min_exp_R = max(min_exp_R, _env_float("NEWS_COUNTER_BIAS_MIN_EXP_R", 0.30))
+
+    min_exp_R = max(min_exp_R, float(min_caution_floor_R))
+    if (action == "BUY" and macro_score <= -0.25) or (action == "SELL" and macro_score >= 0.25):
+        min_exp_R = max(min_exp_R, 0.40)
+    return min_exp_R
+
+
 def compute_atr5_and_atr50(df: Optional[pd.DataFrame], fallback_atr: float = 3.50) -> tuple[float, float]:
     """Compute fast ATR(5) and baseline ATR(50) from an OHLC DataFrame."""
     if df is None or df.empty or len(df) < 2 or not all(c in df.columns for c in ("high", "low", "close")):
@@ -241,19 +268,17 @@ def evaluate_8_gates(
         g4_ok, g4_code, g4_detail = False, "ATR_VOLATILITY_SPIKE", f"TF ATR5/ATR50={tf_spike_ratio:.2f} > {tau_spike:.2f}"
     gate_trace.append({"gate": "GATE_4_STRATEGY", "passed": g4_ok, "veto_reason_code": g4_code, "detail": g4_detail})
 
-    # ---- GATE 5: Macro Compass Concordance & Unavailability Escalation ----
-    min_exp_R = 0.15
+    # ---- GATE 5: Macro Compass Concordance, Breaking News Bias & Unavailability Escalation ----
     macro_score = float(getattr(macro_snap, "concordance_score", 0.0)) if macro_snap is not None else 0.0
     macro_live = bool(getattr(macro_snap, "is_live", False)) if macro_snap is not None else False
     macro_fail_closed = os.environ.get("MACRO_FAIL_CLOSED_ON_OFFLINE", "0") == "1"
-
-    if (action == "BUY" and macro_score <= -0.25) or (action == "SELL" and macro_score >= 0.25):
-        min_exp_R = 0.40
-    if not macro_live:
-        min_exp_R = max(min_exp_R, 0.25)
-    min_exp_R = max(min_exp_R, min_caution_floor_R)
-    if (action == "BUY" and macro_score <= -0.25) or (action == "SELL" and macro_score >= 0.25):
-        min_exp_R = max(min_exp_R, 0.40)
+    min_exp_R = compute_gate5_min_exp_R(
+        action=action,
+        macro_snap=macro_snap,
+        min_caution_floor_R=min_caution_floor_R,
+        live_news=live_news,
+    )
+    news_bias_lbl = str(getattr(live_news, "gold_bias", "NEUTRAL")).upper() if live_news is not None else "NONE"
 
     g5_ok = not (macro_fail_closed and not macro_live)
     g5_code = "MACRO_FEED_OFFLINE_BLOCKED" if not g5_ok else None
@@ -261,7 +286,7 @@ def evaluate_8_gates(
         "gate": "GATE_5_MACRO",
         "passed": g5_ok,
         "veto_reason_code": g5_code,
-        "detail": f"live={macro_live}, score={macro_score:+.2f}, min_exp_R={min_exp_R:.2f}",
+        "detail": f"live={macro_live}, score={macro_score:+.2f}, news_bias={news_bias_lbl}, min_exp_R={min_exp_R:.2f}",
     })
 
     # ---- GATE 6: Calibrated ML Meta-Filter & $0.52 Cost Drag ----
