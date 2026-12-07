@@ -70,21 +70,16 @@ BEARISH_GOLD_KEYWORDS = (
 
 VOLATILITY_ALERT_KEYWORDS = (
     "emergency",
-    "breaking",
+    "flash crash",
     "war",
     "missile",
-    "tariff",
-    "fomc",
-    "powell",
-    "rate cut",
-    "rate hike",
-    "nfp",
-    "payrolls",
-    "cpi",
-    "inflation",
-    "surge",
+    "airstrike",
+    "invasion",
+    "nuclear",
+    "bank run",
+    "default",
+    "circuit breaker",
     "plunge",
-    "crash",
 )
 
 RELEVANCE_KEYWORDS = (

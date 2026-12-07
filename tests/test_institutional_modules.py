@@ -320,13 +320,13 @@ def test_live_news_feed_parsing_and_bias():
     raw = [
         (
             datetime(2026, 12, 3, 17, 15, tzinfo=timezone.utc),
-            "Gold surges on dovish Federal Reserve rate cut bets",
+            "Gold surges on Middle East missile strike shock",
             "Reuters",
             "https://example.com/1",
         ),
         (
             datetime(2026, 12, 3, 17, 15, tzinfo=timezone.utc),
-            "Gold surges on dovish Federal Reserve rate cut bets",
+            "Gold surges on Middle East missile strike shock",
             "DuplicateSource",
             "https://example.com/dup",
         ),

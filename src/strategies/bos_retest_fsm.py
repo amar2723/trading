@@ -106,15 +106,17 @@ class BOSRetestFSM:
         if df_m15 is None or df_m15.empty or len(df_m15) < 30:
             return "REJECT", None, "INSUFFICIENT_M15_BARS"
 
-        # Layer 1: D1 + H4 + H1 must all agree
+        # Layer 1: H4 + H1 must agree, and D1 must not oppose (D1=NEUTRAL is allowed)
         h1_bias = compute_htf_swing_bias(df_h1, lookback=2)
         h4_src = df_h4 if (df_h4 is not None and len(df_h4) >= 10) else resample_h1_to_h4(df_h1)
         h4_bias = compute_htf_swing_bias(h4_src, lookback=2)
         d1_bias = compute_htf_swing_bias(df_d1, lookback=2) if (df_d1 is not None and len(df_d1) >= 10) else h4_bias
 
-        if h1_bias == "NEUTRAL" or h4_bias == "NEUTRAL" or d1_bias == "NEUTRAL":
+        if h1_bias == "NEUTRAL" or h4_bias == "NEUTRAL":
             return "REJECT", None, f"HTF_NEUTRAL (D1={d1_bias}, H4={h4_bias}, H1={h1_bias})"
-        if not (d1_bias == h4_bias == h1_bias):
+        if h4_bias != h1_bias:
+            return "REJECT", None, f"HTF_D1_H4_H1_DISAGREEMENT (D1={d1_bias}, H4={h4_bias}, H1={h1_bias})"
+        if d1_bias != "NEUTRAL" and d1_bias != h4_bias:
             return "REJECT", None, f"HTF_D1_H4_H1_DISAGREEMENT (D1={d1_bias}, H4={h4_bias}, H1={h1_bias})"
 
         direction = "BUY" if h1_bias == "BULLISH" else "SELL"
