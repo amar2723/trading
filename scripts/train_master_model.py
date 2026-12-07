@@ -37,6 +37,11 @@ from src.feature_pipeline import (
     compute_indicator_dataframe,
     extract_features_from_row,
 )
+from src.strategies.benchmark_strategies import (
+    LiquiditySweepReversalStrategy,
+    SessionBreakoutContinuationStrategy,
+    VWAPReversionStrategy,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("MasterProductionTrainer")
@@ -174,7 +179,7 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
                     exit_time = f_time
                     exit_p = effective_sl - BENCHMARK_SLIPPAGE_USD
                     gross = (exit_p - entry_p) * LOT_SIZE * CONTRACT_SIZE
-                    net_pnl = gross - (BENCHMARK_SLIPPAGE_USD * LOT_SIZE * CONTRACT_SIZE)
+                    net_pnl = gross
                     outcome = "BREAK_EVEN" if be_active else "LOSS"
                     break
                 elif f_high >= tp1_p:
@@ -182,7 +187,7 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
                     exit_time = f_time
                     exit_p = tp1_p - BENCHMARK_SLIPPAGE_USD
                     gross = (exit_p - entry_p) * LOT_SIZE * CONTRACT_SIZE
-                    net_pnl = gross - (BENCHMARK_SLIPPAGE_USD * LOT_SIZE * CONTRACT_SIZE)
+                    net_pnl = gross
                     outcome = "WIN"
                     break
                 elif not be_active and f_high >= be_trig_p:
@@ -193,7 +198,7 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
                     exit_time = f_time
                     exit_p = effective_sl + BENCHMARK_SLIPPAGE_USD
                     gross = (entry_p - exit_p) * LOT_SIZE * CONTRACT_SIZE
-                    net_pnl = gross - (BENCHMARK_SLIPPAGE_USD * LOT_SIZE * CONTRACT_SIZE)
+                    net_pnl = gross
                     outcome = "BREAK_EVEN" if be_active else "LOSS"
                     break
                 elif f_low <= tp1_p:
@@ -201,7 +206,7 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
                     exit_time = f_time
                     exit_p = tp1_p + BENCHMARK_SLIPPAGE_USD
                     gross = (entry_p - exit_p) * LOT_SIZE * CONTRACT_SIZE
-                    net_pnl = gross - (BENCHMARK_SLIPPAGE_USD * LOT_SIZE * CONTRACT_SIZE)
+                    net_pnl = gross
                     outcome = "WIN"
                     break
                 elif not be_active and f_low <= be_trig_p:
@@ -233,6 +238,8 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
             "entry_price": entry_p,
             "sl_price": sl_p,
             "tp1_price": tp1_p,
+            "tp_mult": tp_mult,
+            "timeframe": "M5",
             "initial_risk_usd": round(initial_risk_usd, 2),
             "outcome": outcome,
             "net_pnl": round(net_pnl, 2),
@@ -257,7 +264,118 @@ def extract_candidate_dataset(df_m5: pd.DataFrame, df_h1: pd.DataFrame) -> tuple
             "is_asian_chop": float(is_asian),
         })
 
+    # M15 Resampled Candidate Extraction for Train/Live Feature Parity (F11)
+    try:
+        m5_tmp = df_m5.copy()
+        m5_tmp["timestamp"] = pd.to_datetime(m5_tmp["timestamp"])
+        m5_tmp = m5_tmp.sort_values("timestamp").set_index("timestamp")
+        agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+        if "tick_volume" in m5_tmp.columns:
+            agg["tick_volume"] = "sum"
+        elif "volume" in m5_tmp.columns:
+            agg["volume"] = "sum"
+        counts = m5_tmp["close"].resample("15min").count()
+        df_m15 = m5_tmp.resample("15min").agg(agg)
+        df_m15 = df_m15[counts >= 3].dropna(subset=["open", "high", "low", "close"]).reset_index()
+        if len(df_m15) >= 60:
+            df_m15_proc = compute_indicator_dataframe(df_m15, df_h1, timeframe="M15")
+            m15_n = len(df_m15_proc)
+            for j in range(55, m15_n - 10):
+                sub_m15 = df_m15_proc.iloc[: j + 1]
+                sig = SessionBreakoutContinuationStrategy.evaluate(sub_m15, df_h1)
+                if sig is None or sig.action == "HOLD":
+                    sig = LiquiditySweepReversalStrategy.evaluate(sub_m15, df_h1, require_h1_alignment=True)
+                if sig is None or sig.action == "HOLD":
+                    sig = VWAPReversionStrategy.evaluate(sub_m15, df_h1)
+                if sig is None or sig.action not in ("BUY", "SELL"):
+                    continue
+
+                fill_j = j + 1
+                bar_open_fill = float(df_m15_proc["open"].iloc[fill_j])
+                r_dist = max(float(sig.risk_pips) / 10.0, 3.50)
+                tp_m = round(abs(float(sig.tp1) - float(sig.entry)) / max(abs(float(sig.entry) - float(sig.sl)), 0.50), 3)
+                tp_m = max(1.0, min(3.0, tp_m))
+                if sig.action == "BUY":
+                    e_p = round(bar_open_fill + (BENCHMARK_SPREAD_USD / 2.0) + BENCHMARK_SLIPPAGE_USD, 2)
+                    s_p = round(e_p - r_dist, 2)
+                    t_p = round(e_p + r_dist * tp_m, 2)
+                    be_p = round(e_p + max(r_dist * 0.75, 3.50), 2)
+                else:
+                    e_p = round(bar_open_fill - (BENCHMARK_SPREAD_USD / 2.0) - BENCHMARK_SLIPPAGE_USD, 2)
+                    s_p = round(e_p + r_dist, 2)
+                    t_p = round(e_p - r_dist * tp_m, 2)
+                    be_p = round(e_p - max(r_dist * 0.75, 3.50), 2)
+
+                init_risk = abs(e_p - s_p) * LOT_SIZE * CONTRACT_SIZE
+                be_act = False
+                res_m15 = False
+                out_m15 = "TIMEOUT"
+                ex_time = df_m15_proc["timestamp"].iloc[min(m15_n - 1, fill_j + 8)]
+                ex_p = float(df_m15_proc["close"].iloc[min(m15_n - 1, fill_j + 8)])
+                net_m15 = 0.0
+                for fj in range(fill_j, min(m15_n, fill_j + 9)):
+                    fh = float(df_m15_proc["high"].iloc[fj])
+                    fl = float(df_m15_proc["low"].iloc[fj])
+                    ft = df_m15_proc["timestamp"].iloc[fj]
+                    eff_s = e_p if be_act else s_p
+                    if sig.action == "BUY":
+                        if fl <= eff_s:
+                            res_m15, ex_time, ex_p = True, ft, eff_s - BENCHMARK_SLIPPAGE_USD
+                            net_m15 = (ex_p - e_p) * LOT_SIZE * CONTRACT_SIZE
+                            out_m15 = "BREAK_EVEN" if be_act else "LOSS"
+                            break
+                        elif fh >= t_p:
+                            res_m15, ex_time, ex_p = True, ft, t_p - BENCHMARK_SLIPPAGE_USD
+                            net_m15 = (ex_p - e_p) * LOT_SIZE * CONTRACT_SIZE
+                            out_m15 = "WIN"
+                            break
+                        elif not be_act and fh >= be_p:
+                            be_act = True
+                    else:
+                        if fh >= eff_s:
+                            res_m15, ex_time, ex_p = True, ft, eff_s + BENCHMARK_SLIPPAGE_USD
+                            net_m15 = (e_p - ex_p) * LOT_SIZE * CONTRACT_SIZE
+                            out_m15 = "BREAK_EVEN" if be_act else "LOSS"
+                            break
+                        elif fl <= t_p:
+                            res_m15, ex_time, ex_p = True, ft, t_p + BENCHMARK_SLIPPAGE_USD
+                            net_m15 = (e_p - ex_p) * LOT_SIZE * CONTRACT_SIZE
+                            out_m15 = "WIN"
+                            break
+                        elif not be_act and fl <= be_p:
+                            be_act = True
+                if not res_m15:
+                    g = ((ex_p - e_p) if sig.action == "BUY" else (e_p - ex_p)) * LOT_SIZE * CONTRACT_SIZE
+                    net_m15 = g - TOTAL_FRICTION_USD
+                    out_m15 = "WIN" if net_m15 > 0 else "LOSS"
+
+                row_dict = extract_features_from_row(df_m15_proc.iloc[j], sig.action, sig.strategy_name).iloc[0].to_dict()
+                sig_ts = pd.Timestamp(df_m15_proc["timestamp"].iloc[j])
+                candidates.append({
+                    "bar_idx": j,
+                    "signal_time": sig_ts,
+                    "entry_time": pd.Timestamp(df_m15_proc["timestamp"].iloc[fill_j]),
+                    "exit_time": pd.Timestamp(ex_time),
+                    "action": sig.action,
+                    "strategy": sig.strategy_name,
+                    "entry_price": e_p,
+                    "sl_price": s_p,
+                    "tp1_price": t_p,
+                    "tp_mult": tp_m,
+                    "timeframe": "M15",
+                    "initial_risk_usd": round(init_risk, 2),
+                    "outcome": out_m15,
+                    "net_pnl": round(net_m15, 2),
+                    "pnl_R": round(net_m15 / max(0.50, init_risk), 3),
+                    "target": 1 if out_m15 == "WIN" else 0,
+                    **row_dict,
+                })
+    except Exception as m15_exc:
+        logger.debug("M15 candidate extraction note: %s", m15_exc)
+
     df_cand = pd.DataFrame(candidates)
+    if not df_cand.empty and "signal_time" in df_cand.columns:
+        df_cand = df_cand.sort_values("signal_time").reset_index(drop=True)
     logger.info("Extracted %d total candidate setups across %d market candles.", len(df_cand), n)
     return df_cand, sha256_hash
 
@@ -324,15 +442,38 @@ def train_and_deploy():
     )
     lgb_clf.fit(X_train_scaled, y_train)
 
-    # 4. Out-of-Sample Probability Calibration
+    # 4. Out-of-Sample Probability Calibration (No-leakage sub_scaler + matched scale_pos_weight & hyperparams)
     cal_split = int(len(X_train) * 0.70)
-    X_sub_tr = X_train_scaled[:cal_split]
+    X_sub_tr_raw = X_train.iloc[:cal_split]
     y_sub_tr = y_train.iloc[:cal_split]
-    X_sub_cal = X_train_scaled[cal_split:]
+    X_sub_cal_raw = X_train.iloc[cal_split:]
     y_sub_cal = y_train.iloc[cal_split:]
 
-    xgb_sub = xgb.XGBClassifier(n_estimators=100, max_depth=4, learning_rate=0.04, random_state=42, eval_metric="logloss")
-    lgb_sub = lgb.LGBMClassifier(n_estimators=100, max_depth=4, learning_rate=0.04, random_state=42, verbosity=-1)
+    sub_scaler = StandardScaler()
+    X_sub_tr = sub_scaler.fit_transform(X_sub_tr_raw)
+    X_sub_cal = sub_scaler.transform(X_sub_cal_raw)
+
+    sub_scale_pos = float((y_sub_tr == 0).sum()) / max(1.0, float((y_sub_tr == 1).sum()))
+    xgb_sub = xgb.XGBClassifier(
+        n_estimators=180,
+        max_depth=4,
+        learning_rate=0.03,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        scale_pos_weight=sub_scale_pos,
+        random_state=42,
+        eval_metric="logloss",
+    )
+    lgb_sub = lgb.LGBMClassifier(
+        n_estimators=180,
+        max_depth=4,
+        learning_rate=0.03,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        scale_pos_weight=sub_scale_pos,
+        random_state=42,
+        verbosity=-1,
+    )
     xgb_sub.fit(X_sub_tr, y_sub_tr)
     lgb_sub.fit(X_sub_tr, y_sub_tr)
 
@@ -354,9 +495,10 @@ def train_and_deploy():
     brier = float(brier_score_loss(y_test, p_cal_test))
     test_acc = float(accuracy_score(y_test, (p_cal_test >= 0.50).astype(int)))
 
-    # Calculate Expected Return E[R] for each test trade
+    # Calculate Expected Return E[R] for each test trade using per-candidate tp_mult
     cost_R = (TOTAL_FRICTION_USD / df_test["initial_risk_usd"]).values
-    exp_R = (p_cal_test * 1.5) - ((1.0 - p_cal_test) * 1.0) - cost_R
+    tp_mult_arr = df_test["tp_mult"].values if "tp_mult" in df_test.columns else 1.5
+    exp_R = (p_cal_test * tp_mult_arr) - ((1.0 - p_cal_test) * 1.0) - cost_R
 
     # Meta-Filter Decision at standard hurdle (+0.15R)
     take_mask = exp_R >= 0.15

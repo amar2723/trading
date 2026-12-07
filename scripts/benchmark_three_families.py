@@ -50,15 +50,26 @@ TRAP_HOURS_UTC = {2, 5, 10, 16, 20, 23}
 
 
 def _resample_m5_to_m15(df_m5: pd.DataFrame) -> pd.DataFrame:
+    required_cols = ["timestamp", "open", "high", "low", "close"]
+    if df_m5 is None or df_m5.empty or not all(c in df_m5.columns for c in required_cols):
+        return pd.DataFrame()
     tmp = df_m5.copy()
-    tmp["timestamp"] = pd.to_datetime(tmp["timestamp"])
-    tmp = tmp.sort_values("timestamp").set_index("timestamp")
+    tmp["timestamp"] = pd.to_datetime(tmp["timestamp"], errors="coerce")
+    for col in ("open", "high", "low", "close"):
+        tmp[col] = pd.to_numeric(tmp[col], errors="coerce")
+    tmp = tmp.dropna(subset=required_cols)
+    if tmp.empty:
+        return pd.DataFrame()
+    tmp = tmp.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").set_index("timestamp")
     agg_map = {"open": "first", "high": "max", "low": "min", "close": "last"}
     if "tick_volume" in tmp.columns:
         agg_map["tick_volume"] = "sum"
     if "volume" in tmp.columns:
         agg_map["volume"] = "sum"
-    return tmp.resample("15min").agg(agg_map).dropna(subset=["open", "high", "low", "close"]).reset_index()
+    resampler = tmp.resample("15min")
+    counts = resampler["close"].count()
+    df_m15 = resampler.agg(agg_map)
+    return df_m15.loc[counts >= 3].dropna(subset=["open", "high", "low", "close"]).reset_index()
 
 
 def run_event_driven_strategy(

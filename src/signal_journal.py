@@ -39,8 +39,14 @@ class SignalJournal:
         risk_usd: float,
         veto_reason: str | None = None,
         bar_timestamp: str = "",
+        confirmed: bool = True,
+        failed_gate: str | None = None,
+        veto_reason_code: str | None = None,
+        session_window: str | None = None,
+        gate_trace: list[dict[str, Any]] | None = None,
     ) -> str:
         signal_id = f"sig_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex[:6]}"
+        is_executable = bool(confirmed and ml_decision == "TAKE" and risk_approved and action != "HOLD")
         record = {
             "signal_id": signal_id,
             "decision_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -59,9 +65,18 @@ class SignalJournal:
             "approved_lot_size": risk_lot_size,
             "risk_usd": risk_usd,
             "veto_reason": veto_reason,
-            "final_action": "TRADE" if (ml_decision == "TAKE" and risk_approved and action != "HOLD") else "HOLD",
-            "resolution_status": "PENDING" if (ml_decision == "TAKE" and risk_approved and action != "HOLD") else "NOT_EXECUTED",
+            "confirmed": bool(confirmed),
+            "final_action": "TRADE" if is_executable else "HOLD",
+            "resolution_status": "PENDING" if is_executable else "NOT_EXECUTED",
         }
+        if failed_gate is not None:
+            record["failed_gate"] = failed_gate
+        if veto_reason_code is not None:
+            record["veto_reason_code"] = veto_reason_code
+        if session_window is not None:
+            record["session_window"] = session_window
+        if gate_trace is not None:
+            record["gate_trace"] = gate_trace
         with open(self.journal_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
         return signal_id
@@ -75,10 +90,12 @@ class SignalJournal:
         net_R: float,
         mae_pips: float = 0.0,
         mfe_pips: float = 0.0,
+        strategy_name: str = "",
     ):
         record = {
             "event": "TRADE_RESOLVED",
             "signal_id": signal_id,
+            "strategy_name": strategy_name,
             "resolution_timestamp": datetime.now(timezone.utc).isoformat(),
             "outcome": outcome,
             "exit_price": exit_price,

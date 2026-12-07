@@ -241,7 +241,10 @@ class LiveNewsFeed:
                 continue
             seen_titles.add(norm_key)
 
-            age_min = max(0.0, (now_utc - dt_utc).total_seconds() / 60.0)
+            diff_sec = (now_utc - dt_utc).total_seconds()
+            if diff_sec < 0:
+                continue  # Headline is from after now_utc (e.g. historical replay)
+            age_min = diff_sec / 60.0
             sentiment, is_alert = _classify_headline(title, age_min)
             if sentiment == "BULLISH_GOLD":
                 bull_count += 1
@@ -306,8 +309,25 @@ class LiveNewsFeed:
             not force_refresh
             and self._cached_snapshot is not None
             and self._last_fetch is not None
+            and self._cached_snapshot.source_used != "UNAVAILABLE"
             and (now_utc - self._last_fetch) < timedelta(minutes=self.cache_minutes)
         ):
+            # Recompute age_minutes and risk_alert dynamically against now_utc
+            any_alert = False
+            for h in self._cached_snapshot.headlines:
+                try:
+                    pub_dt = datetime.strptime(h.published_utc, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+                    diff_sec = (now_utc - pub_dt).total_seconds()
+                    if diff_sec < 0:
+                        continue
+                    age_min = diff_sec / 60.0
+                    h.age_minutes = round(age_min, 1)
+                    _, is_alert = _classify_headline(h.title, age_min)
+                    if is_alert:
+                        any_alert = True
+                except Exception:
+                    continue
+            self._cached_snapshot.risk_alert = any_alert
             return self._cached_snapshot
 
         raw: List[tuple[datetime, str, str, str]] = []
@@ -342,6 +362,7 @@ class LiveNewsFeed:
                 logger.warning("%s RSS fetch failed: %s", label, e)
 
         snapshot = self.parse_raw_articles(raw, now_utc, source_used)
-        self._cached_snapshot = snapshot
-        self._last_fetch = now_utc
+        if snapshot.source_used != "UNAVAILABLE":
+            self._cached_snapshot = snapshot
+            self._last_fetch = now_utc
         return snapshot

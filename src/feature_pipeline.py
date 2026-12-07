@@ -54,6 +54,7 @@ FEATURE_COLUMNS = [
 def compute_indicator_dataframe(
     df_m5: pd.DataFrame,
     df_h1: pd.DataFrame | None = None,
+    timeframe: str = "M5",
 ) -> pd.DataFrame:
     """
     Computes all technical indicators causally on the full M5 DataFrame.
@@ -164,10 +165,12 @@ def compute_indicator_dataframe(
     df["dist_ema_50"] = (df["close"] - df["ema_50"]) / df["ema_50"] * 100.0
     df["atr_pct"] = (df["atr"] / df["close"]) * 100.0
 
-    # Causal rolling 288-bar (24h) VWAP & ATR-normalized distance
+    # Causal rolling 24h VWAP & ATR-normalized distance (288 M5, 96 M15, 24 H1)
+    tf_key = str(timeframe or "M5").upper()
+    vwap_window = {"M5": 288, "M15": 96, "H1": 24}.get(tf_key, 288)
     tp = (df["high"] + df["low"] + df["close"]) / 3.0
     vol_s = df[vol_col].astype(float).clip(lower=1.0) if vol_col else pd.Series(1.0, index=df.index)
-    rolling_vwap = (tp * vol_s).rolling(288, min_periods=1).sum() / vol_s.rolling(288, min_periods=1).sum()
+    rolling_vwap = (tp * vol_s).rolling(vwap_window, min_periods=1).sum() / vol_s.rolling(vwap_window, min_periods=1).sum()
     df["session_vwap"] = rolling_vwap
     safe_atr = df["atr"].replace(0.0, np.nan).fillna(3.50)
     df["dist_vwap_atr"] = ((df["close"] - rolling_vwap) / safe_atr).fillna(0.0)

@@ -13,6 +13,7 @@ Engineered with the 6 Master Tactical Upgrades:
 
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -46,10 +47,12 @@ from src.liquidity_map import LiquidityMap
 from src.ml_meta_filter import MLMetaFilter, FilterDecision
 from src.risk_governor import RiskGovernor
 from src.signal_journal import SignalJournal
-from src.broker_adapter import OctaBrokerAdapter
+from src.broker_adapter import OctaBrokerAdapter, BrokerPosition
 from src.macro_compass import MacroCompass, MacroSnapshot
 from src.realtime.economic_calendar import NewsCalendarFilter, NewsStatus
 from src.realtime.live_news_feed import LiveNewsFeed, LiveNewsSnapshot
+from src.session_windows import classify_session_window
+from src.confirmation_pipeline import evaluate_8_gates, check_h1_cta_momentum
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -79,8 +82,29 @@ risk_governor = RiskGovernor(
     news_filter=news_filter,
     use_empirical_trap_hours=True,
 )
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return float(default)
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0 else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 signal_journal = SignalJournal()
-broker = OctaBrokerAdapter(initial_demo_equity=40.68, partial_tp1=True)
+broker = OctaBrokerAdapter(
+    initial_demo_equity=_parse_positive_float_env("LIVE_ACCOUNT_EQUITY", 40.68),
+    partial_tp1=True,
+)
+shadow_broker = OctaBrokerAdapter(
+    initial_demo_equity=_parse_positive_float_env("SHADOW_DEMO_EQUITY", 5000.0),
+    mode="SHADOW_DEMO",
+    csv_file=ROOT / "reports/octa_shadow_trades.csv",
+    ledger_file=ROOT / "reports/octa_shadow_ledger.csv",
+    partial_tp1=True,
+)
 
 
 def get_institutional_keyboard() -> dict:
@@ -113,8 +137,8 @@ def log_audit_record(data: dict):
 
 
 class ProductionRuntimeManager:
-    def __init__(self):
-        self.state_file = STATE_FILE
+    def __init__(self, state_file: Path | None = None):
+        self.state_file = Path(state_file) if state_file is not None else STATE_FILE
         self.state = self.load_state()
         self.ensemble = self.load_ensemble()
 
@@ -129,13 +153,8 @@ class ProductionRuntimeManager:
         return None
 
     def load_state(self) -> dict:
-        if self.state_file.exists():
-            try:
-                with open(self.state_file, "r") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {
+        today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        defaults = {
             "alerts_enabled": True,
             "total_predictions": 0,
             "wins": 0,
@@ -144,12 +163,32 @@ class ProductionRuntimeManager:
             "pending_trades": [],
             "last_alerted_candle": None,
             "last_toggle_time": str(datetime.now()),
+            "risk_breaker_date_utc": today_utc,
+            "daily_loss_R": 0.0,
+            "consecutive_losses": 0,
+            "last_ticked_candle": None,
+            "processed_closed_tickets": [],
+            "last_h1_cta_bar_time": None,
+            "kill_switch": False,
         }
+        if self.state_file.exists():
+            try:
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    for k, v in defaults.items():
+                        loaded.setdefault(k, v)
+                    return loaded
+            except Exception:
+                pass
+        return defaults
 
     def save_state(self):
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.state_file, "w") as f:
+        tmp_path = self.state_file.with_suffix(".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(self.state, f, indent=2)
+        os.replace(tmp_path, self.state_file)
 
     def set_alerts(self, enabled: bool):
         self.state["alerts_enabled"] = enabled
@@ -254,15 +293,22 @@ class ProductionRuntimeManager:
 
 
 _H1_CACHE: dict = {"timestamp": 0.0, "df": None, "source": "", "spot": False}
+_LIQUIDITY_MAP_SINGLETON = LiquidityMap()
 
 
 def resample_m5_to_m15(df_m5: pd.DataFrame) -> pd.DataFrame:
-    """Resamples an M5 OHLCV DataFrame to causal 15-minute bars."""
-    if df_m5 is None or df_m5.empty or "timestamp" not in df_m5.columns:
+    """Resamples an M5 OHLCV DataFrame to causal complete 15-minute bars (requires >= 3 valid M5 bars per bucket)."""
+    required_cols = ["timestamp", "open", "high", "low", "close"]
+    if df_m5 is None or df_m5.empty or not all(c in df_m5.columns for c in required_cols):
         return pd.DataFrame()
     tmp = df_m5.copy()
-    tmp["timestamp"] = pd.to_datetime(tmp["timestamp"])
-    tmp = tmp.sort_values("timestamp").set_index("timestamp")
+    tmp["timestamp"] = pd.to_datetime(tmp["timestamp"], errors="coerce")
+    for col in ("open", "high", "low", "close"):
+        tmp[col] = pd.to_numeric(tmp[col], errors="coerce")
+    tmp = tmp.dropna(subset=required_cols)
+    if tmp.empty:
+        return pd.DataFrame()
+    tmp = tmp.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").set_index("timestamp")
     agg_map: dict[str, str] = {
         "open": "first",
         "high": "max",
@@ -273,7 +319,10 @@ def resample_m5_to_m15(df_m5: pd.DataFrame) -> pd.DataFrame:
         agg_map["tick_volume"] = "sum"
     if "volume" in tmp.columns:
         agg_map["volume"] = "sum"
-    df_m15 = tmp.resample("15min").agg(agg_map).dropna(subset=["open", "high", "low", "close"]).reset_index()
+    resampler = tmp.resample("15min")
+    counts = resampler["close"].count()
+    df_m15 = resampler.agg(agg_map)
+    df_m15 = df_m15.loc[counts >= 3].dropna(subset=["open", "high", "low", "close"]).reset_index()
     for col in ("data_source", "is_broker_spot", "is_futures_proxy"):
         if col in df_m5.columns:
             df_m15[col] = df_m5[col].iloc[-1]
@@ -304,7 +353,7 @@ def get_strategy_edge_throttle(
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if "signal_id" in rec and "strategy_name" in rec:
+                if rec.get("signal_id") and rec.get("strategy_name"):
                     sig_to_strat[rec["signal_id"]] = rec["strategy_name"]
                 if rec.get("event") == "TRADE_RESOLVED":
                     s_name = rec.get("strategy_name") or sig_to_strat.get(rec.get("signal_id", ""), "")
@@ -327,8 +376,181 @@ def get_strategy_edge_throttle(
     return 1.0
 
 
-def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManager) -> dict:
+def _parse_utc_date(ts_str: str | None) -> str | None:
+    if not ts_str:
+        return None
+    s = str(ts_str).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%d")
+
+
+def _is_break_even_exit(pos: BrokerPosition) -> bool:
+    reason_u = (pos.close_reason or "").upper()
+    return "BREAK_EVEN" in reason_u
+
+
+def reconstruct_risk_breakers_from_positions(
+    closed_positions: list[BrokerPosition],
+    now_utc: datetime | None = None,
+) -> tuple[float, int]:
+    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    today_utc = ref_now.strftime("%Y-%m-%d")
+
+    daily_loss_r = 0.0
+    consec = 0
+    for pos in closed_positions:
+        is_be = _is_break_even_exit(pos)
+        if _parse_utc_date(pos.close_time) == today_utc:
+            if float(pos.pnl_R) < 0 and not is_be:
+                daily_loss_r += abs(float(pos.pnl_R))
+        if float(pos.pnl_usd) < 0 and not is_be:
+            consec += 1
+        else:
+            consec = 0
+    return round(daily_loss_r, 3), consec
+
+
+def sync_risk_breakers_on_startup(
+    mgr: ProductionRuntimeManager,
+    target_broker: OctaBrokerAdapter,
+    risk_gov: RiskGovernor,
+    now_utc: datetime | None = None,
+) -> tuple[float, int]:
+    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    today_utc = ref_now.strftime("%Y-%m-%d")
+
+    if mgr.state.get("risk_breaker_date_utc") != today_utc:
+        mgr.state["daily_loss_R"] = 0.0
+        mgr.state["risk_breaker_date_utc"] = today_utc
+
+    recon_daily_r, recon_consec = reconstruct_risk_breakers_from_positions(
+        target_broker.closed_positions, now_utc=ref_now
+    )
+    if target_broker.closed_positions:
+        mgr.state["daily_loss_R"] = round(
+            max(float(mgr.state.get("daily_loss_R", 0.0)), recon_daily_r), 3
+        )
+        mgr.state["consecutive_losses"] = recon_consec
+
+    risk_gov.consecutive_losses = int(mgr.state.get("consecutive_losses", 0))
+    mgr.save_state()
+    return float(mgr.state.get("daily_loss_R", 0.0)), int(risk_gov.consecutive_losses)
+
+
+def record_closed_position_risk(
+    pos: BrokerPosition,
+    mgr: ProductionRuntimeManager,
+    risk_gov: RiskGovernor,
+    now_utc: datetime | None = None,
+) -> None:
+    processed = mgr.state.setdefault("processed_closed_tickets", [])
+    if pos.ticket in processed:
+        return
+
+    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    today_utc = ref_now.strftime("%Y-%m-%d")
+
+    if mgr.state.get("risk_breaker_date_utc") != today_utc:
+        mgr.state["daily_loss_R"] = 0.0
+        mgr.state["risk_breaker_date_utc"] = today_utc
+
+    is_be = _is_break_even_exit(pos)
+    if is_be:
+        risk_gov.record_trade_result(max(0.0, float(pos.pnl_usd)))
+    else:
+        risk_gov.record_trade_result(float(pos.pnl_usd))
+
+    close_date = _parse_utc_date(pos.close_time) or today_utc
+    if close_date == today_utc and float(pos.pnl_R) < 0 and not is_be:
+        mgr.state["daily_loss_R"] = round(
+            float(mgr.state.get("daily_loss_R", 0.0)) + abs(float(pos.pnl_R)), 3
+        )
+
+    mgr.state["consecutive_losses"] = int(risk_gov.consecutive_losses)
+    processed.append(pos.ticket)
+    if len(processed) > 200:
+        mgr.state["processed_closed_tickets"] = processed[-200:]
+    mgr.save_state()
+
+
+def _is_order_within_broker_capital(
+    target_broker: OctaBrokerAdapter,
+    lots: float,
+    entry: float,
+    sl: float,
+    risk_gov: RiskGovernor,
+) -> tuple[bool, str]:
+    if lots < target_broker.min_lot:
+        return False, f"lots {lots:.4f} < min_lot {target_broker.min_lot:.2f}"
+    stop_dist = abs(float(entry) - float(sl))
+    if stop_dist <= 0.05:
+        return False, f"stop_dist {stop_dist:.4f} <= 0.05"
+    quote = target_broker.get_symbol_quote(float(entry))
+    friction = quote.spread_price_usd + risk_gov.round_trip_slippage_usd
+    est_risk_usd = round(float(lots) * target_broker.contract_size * (stop_dist + friction), 2)
+    est_risk_pct = round((est_risk_usd / max(0.01, float(target_broker.equity))) * 100.0, 2)
+    if est_risk_pct > risk_gov.max_risk_pct:
+        return (
+            False,
+            f"est_risk ${est_risk_usd:.2f} ({est_risk_pct:.2f}% of ${target_broker.equity:.2f}) "
+            f"exceeds {risk_gov.max_risk_pct:.2f}% ceiling",
+        )
+    return True, "OK"
+
+
+def _derive_trade_outcome(pos: BrokerPosition) -> str:
+    reason_u = (pos.close_reason or "").upper()
+    if "TAKE_PROFIT" in reason_u:
+        return "WIN"
+    if "BREAK_EVEN" in reason_u:
+        return "BREAK_EVEN"
+    if "TIME_STOP" in reason_u:
+        if pos.pnl_usd > 0:
+            return "WIN"
+        if pos.pnl_usd == 0:
+            return "BREAK_EVEN"
+        return "LOSS"
+    return "LOSS"
+
+
+def analyze_with_6_master_upgrades(
+    df: pd.DataFrame,
+    mgr: ProductionRuntimeManager,
+    broker_inst: OctaBrokerAdapter | None = None,
+    shadow_broker_inst: OctaBrokerAdapter | None = None,
+    risk_gov: RiskGovernor | None = None,
+    journal_path: Path | None = None,
+    now_utc: datetime | None = None,
+) -> dict:
     global _H1_CACHE
+    active_broker = broker_inst if broker_inst is not None else broker
+    active_shadow_broker = shadow_broker_inst if shadow_broker_inst is not None else shadow_broker
+    active_risk_gov = risk_gov if risk_gov is not None else risk_governor
+    active_journal_path = journal_path if journal_path is not None else signal_journal.journal_file
     if df is None or df.empty or len(df) < 5 or "timestamp" not in df.columns:
         return {
             "price": 0.0,
@@ -376,12 +598,21 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
 
     df_h1 = None
     now_mono = time.time()
+    expected_latest_h1_ts = pd.to_datetime(last_ts, utc=True).floor("1h") - pd.Timedelta(hours=1)
+    h1_cache_fresh = False
     if (
         _H1_CACHE["df"] is not None
         and (now_mono - _H1_CACHE["timestamp"]) < 60.0
         and _H1_CACHE["source"] == m5_source
         and _H1_CACHE["spot"] == m5_is_broker_spot
     ):
+        cached_h1 = _H1_CACHE["df"]
+        if "timestamp" in cached_h1.columns and not cached_h1.empty:
+            cached_h1_last = pd.to_datetime(cached_h1["timestamp"].iloc[-1], utc=True)
+            h1_cache_fresh = cached_h1_last >= expected_latest_h1_ts
+        else:
+            h1_cache_fresh = True
+    if h1_cache_fresh:
         df_h1 = _H1_CACHE["df"]
     else:
         try:
@@ -439,14 +670,14 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     m15_atr_val = atr_val
     if df_m15 is not None and len(df_m15) >= 20:
         try:
-            df_m15_proc = compute_indicator_dataframe(df_m15, df_h1=df_h1)
+            df_m15_proc = compute_indicator_dataframe(df_m15, df_h1=df_h1, timeframe="M15")
             if not df_m15_proc.empty and "atr" in df_m15_proc.columns and not pd.isna(df_m15_proc["atr"].iloc[-1]):
                 m15_atr_val = float(df_m15_proc["atr"].iloc[-1])
         except Exception as m15_err:
             logger.debug("M15 indicator pipeline note: %s", m15_err)
 
     # Phase 2 Strategy Layer Evaluation (Deterministic Entry Engines)
-    lmap = LiquidityMap()
+    lmap = _LIQUIDITY_MAP_SINGLETON
     watchlist = lmap.get_pre_sweep_liquidity_watchlist(df, df_h1=df_h1)
     sweep_df = df_m15_proc if (df_m15_proc is not None and len(df_m15_proc) >= 20) else df_proc
     sig_sweep = LiquiditySweepReversalStrategy.evaluate(sweep_df, df_h1, require_h1_alignment=True)
@@ -460,7 +691,7 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     sig_h1_cta = None
     if df_h1 is not None and len(df_h1) >= 20:
         try:
-            df_h1_proc = compute_indicator_dataframe(df_h1)
+            df_h1_proc = compute_indicator_dataframe(df_h1, timeframe="H1")
             h1_atr_val = float(df_h1_proc["atr"].iloc[-1]) if not pd.isna(df_h1_proc["atr"].iloc[-1]) else atr_val
             if len(df_h1_proc) >= 55 and os.environ.get("ENABLE_H1_CTA_SIGNALS", "1") == "1":
                 sig_h1_cta = TrendFollowingStrategy.evaluate(df_h1_proc)
@@ -488,9 +719,19 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             logger.debug("M15 VWAP evaluation note: %s", vwap_err)
 
     # JPMorgan Institutional Pillar 1 & 2: Macro Compass, Economic Calendar & Live Breaking Headlines
+    now_utc_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if now_utc_dt.tzinfo is None:
+        now_utc_dt = now_utc_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_utc_dt = now_utc_dt.astimezone(timezone.utc)
+    bar_ts_dt = pd.to_datetime(last_ts, utc=True).to_pydatetime()
+
     macro_snap = macro_compass.get_snapshot()
-    news_status = news_filter.get_news_status()
-    live_news = live_news_feed.get_live_news()
+    news_status = news_filter.get_news_status(current_dt=now_utc_dt)
+    try:
+        live_news = live_news_feed.get_live_news(now_utc=now_utc_dt)
+    except TypeError:
+        live_news = live_news_feed.get_live_news()
 
     # User Preference: SWEEP_ONLY_MODE (Set SWEEP_ONLY_MODE=1 to trade ONLY verified post-liquidity sweeps)
     sweep_only_mode = os.environ.get("SWEEP_ONLY_MODE", "0") == "1"
@@ -604,29 +845,49 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             f"• 5. Model Score: Pending Meta-Filter."
         )
 
-    # Phase 2 ML Meta-Filter Expected R Evaluation (Strict +0.15R Hurdle with spread/slip cost drag)
-    # Institutional Macro Concordance Adverse Hurdle: raise hurdle to +0.40R if macro forces oppose signal
+    # Phase 2 ML Meta-Filter Expected R Evaluation (Strict +0.15R Hurdle with $0.52 cost drag)
+    # Gate 5 Macro Concordance + Offline Escalation + Caution Window Hurdle Floor
+    caution_bump = 0.10
+    try:
+        caution_bump = float(os.environ.get("CAUTION_WINDOW_HURDLE_BUMP", "0.10"))
+    except ValueError:
+        caution_bump = 0.10
+    bar_win_info = classify_session_window(bar_ts_dt, strategy_name=active_strategy if action != "HOLD" else None, is_broker_spot=(is_broker_spot and data_source == "BROKER_MT5_SPOT"))
+    wall_win_info = classify_session_window(now_utc_dt, strategy_name=active_strategy if action != "HOLD" else None, is_broker_spot=(is_broker_spot and data_source == "BROKER_MT5_SPOT")) if os.environ.get("GATE1_CHECK_WALL_UTC", "1") == "1" else bar_win_info
+    caution_floor_R = max(bar_win_info["min_caution_floor_R"], wall_win_info["min_caution_floor_R"])
+
     min_exp_R = 0.15
     if action == "BUY" and macro_snap.concordance_score <= -0.25:
         min_exp_R = 0.40  # DXY/Yields headwind against Gold
     elif action == "SELL" and macro_snap.concordance_score >= 0.25:
         min_exp_R = 0.40  # DXY/Yields tailwind supporting Gold (opposing short)
+    if not getattr(macro_snap, "is_live", False):
+        min_exp_R = max(min_exp_R, 0.25)
+    min_exp_R = max(min_exp_R, caution_floor_R)
+    if (action == "BUY" and macro_snap.concordance_score <= -0.25) or (action == "SELL" and macro_snap.concordance_score >= 0.25):
+        min_exp_R = max(min_exp_R, 0.40)
 
     cand_rr = (abs(tp1 - entry) / max(risk_dist, 0.50)) if (action != "HOLD" and risk_dist > 0) else 1.5
-    if action != "HOLD" and active_strategy == "TREND_FOLLOWING_CTA":
-        # H1 CTA TrendFollowingStrategy is validated directly on 2Y H1 OOS; bypass M5 noise meta-filter
+    allow_cta_bypass = os.environ.get("ALLOW_CTA_ML_BYPASS", "0") == "1"
+    cta_mom_ok, cta_mom_detail = check_h1_cta_momentum(df_h1_proc) if active_strategy == "TREND_FOLLOWING_CTA" else (True, "")
+    ml_eval_df = (
+        df_m15_proc
+        if (active_strategy in ("SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK", "LIQUIDITY_SWEEP_REVERSAL") and df_m15_proc is not None and len(df_m15_proc) >= 20)
+        else df_proc
+    )
+    if action != "HOLD" and active_strategy == "TREND_FOLLOWING_CTA" and allow_cta_bypass:
         ml_verdict = FilterDecision(
             decision="TAKE",
             predicted_win_prob=0.65,
             expected_R=0.25,
             confidence_pct=65.0,
-            filter_reason="Bypassed M5 MLMetaFilter for H1 CTA TrendFollowingStrategy.",
+            filter_reason="Bypassed M5 MLMetaFilter for H1 CTA TrendFollowingStrategy (ALLOW_CTA_ML_BYPASS=1).",
         )
     else:
         ml_verdict = meta_filter.evaluate_candidate(
             candidate_action=action,
             strategy_name=active_strategy,
-            df_m5=df_proc,
+            df_m5=ml_eval_df if active_strategy != "TREND_FOLLOWING_CTA" else df_proc,
             h1_trend_bias=h1_trend_bias,
             h1_dist_ema50=h1_dist_ema50,
             risk_usd=max(1.0, risk_dist * 1.0),
@@ -651,25 +912,96 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         eff_atr_benchmark = None
 
     max_hold_hours = 36.0 if active_strategy == "TREND_FOLLOWING_CTA" else None
-    edge_throttle = get_strategy_edge_throttle(active_strategy)
+    edge_throttle = get_strategy_edge_throttle(active_strategy, journal_path=active_journal_path)
 
-    now_utc_dt = datetime.now(timezone.utc)
+    today_utc = now_utc_dt.strftime("%Y-%m-%d")
+
+    state_date_utc = mgr.state.get("risk_breaker_date_utc")
+    if state_date_utc and state_date_utc != today_utc:
+        active_daily_loss_R = 0.0
+    else:
+        active_daily_loss_R = float(mgr.state.get("daily_loss_R", 0.0))
+    active_consec_losses = max(
+        int(mgr.state.get("consecutive_losses", 0)),
+        int(getattr(active_risk_gov, "consecutive_losses", 0)),
+    )
+
     # Phase 2 Risk Governor Review (with Trap-Hour Gate, Rollover/Weekend Shield, Vol-Targeting, & Live Spread)
-    quote = broker.get_symbol_quote(current_price)
-    risk_approval = risk_governor.review_trade(
-        equity=broker.equity,
+    quote = active_broker.get_symbol_quote(current_price)
+    risk_approval = active_risk_gov.review_trade(
+        equity=active_broker.equity,
         risk_pips=risk_dist * 10.0,
         stop_dist_usd=risk_dist,
         spread_price_usd=quote.spread_price_usd,
         current_spread_pips=quote.spread_pips,
-        open_positions_count=len(broker.open_positions),
+        open_positions_count=len(active_broker.open_positions),
+        daily_loss_R=active_daily_loss_R,
         session_hour=curr_hour,
         atr_current=eff_atr,
         conviction_score=ml_verdict.predicted_win_prob,
         news_status=news_status,
+        consecutive_losses=active_consec_losses,
         utc_dt=now_utc_dt,
         atr_benchmark=eff_atr_benchmark,
         strategy_risk_scale=edge_throttle,
+    )
+
+    # Evaluate Live 8-Gate Confirmation Pipeline
+    m5_is_futures = bool(df["is_futures_proxy"].iloc[-1]) if "is_futures_proxy" in df.columns else False
+    feed_valid = is_valid_live_candle_feed(df, min_bars=30) if now_utc is not None else (len(df) >= 30 and bool(np.isfinite(float(last_row["close"]))) and float(last_row["close"]) > 0)
+    wall_utc_for_gates = now_utc_dt if now_utc is not None else bar_ts_dt
+    forced_liq_tripped = bool(getattr(_LIQUIDITY_MAP_SINGLETON.liquidation_monitor, "is_tripped", False))
+    spot_spread_pips_attr = df.attrs.get("spot_spread_pips")
+    if spot_spread_pips_attr is not None and math.isfinite(float(spot_spread_pips_attr)) and float(spot_spread_pips_attr) >= 0:
+        eff_spread_usd = float(spot_spread_pips_attr) * 0.10
+    else:
+        eff_spread_usd = float(quote.spread_price_usd)
+
+    live_eval_df = df_h1_proc if active_strategy == "TREND_FOLLOWING_CTA" else ml_eval_df
+    live_eval_tf = "H1" if active_strategy == "TREND_FOLLOWING_CTA" else ("M15" if live_eval_df is df_m15_proc else "M5")
+    live_within_cap, live_cap_reason = _is_order_within_broker_capital(
+        target_broker=active_broker,
+        lots=risk_approval.lot_size,
+        entry=entry,
+        sl=sl,
+        risk_gov=active_risk_gov,
+    ) if action in ("BUY", "SELL") else (True, "HOLD")
+    live_gates = evaluate_8_gates(
+        is_live_mode=True,
+        feed_valid=feed_valid,
+        df_h1_available=(df_h1 is not None and not df_h1.empty),
+        timeframe_mismatch=timeframe_mismatch,
+        timeframe_mismatch_reason=timeframe_mismatch_reason,
+        is_broker_spot=is_broker_spot,
+        is_futures_proxy=m5_is_futures,
+        data_source=data_source,
+        spot_price=current_price,
+        bar_close=float(last_row["close"]),
+        atr_m5=atr_val,
+        bar_ts=bar_ts_dt,
+        utc_dt=wall_utc_for_gates,
+        strategy_name=active_strategy,
+        action=action,
+        sl=sl,
+        bar_time_str=chosen_sig.bar_time if chosen_sig else str(last_ts),
+        last_h1_cta_bar_time=mgr.state.get("last_h1_cta_bar_time"),
+        h1_trend_bias=h1_trend_bias,
+        eval_df=live_eval_df,
+        eval_tf=live_eval_tf,
+        df_m5_proc=df_proc,
+        current_spread_usd=eff_spread_usd,
+        news_status=news_status,
+        live_news=live_news,
+        forced_liq_tripped=forced_liq_tripped,
+        macro_snap=macro_snap,
+        ml_verdict=ml_verdict,
+        cta_momentum_ok=cta_mom_ok,
+        risk_approval=risk_approval,
+        open_positions_count=len(active_broker.open_positions),
+        within_capital=live_within_cap,
+        capital_reason=live_cap_reason,
+        is_quarantined=bool(getattr(active_broker, "is_ledger_corrupted", False) or getattr(active_broker, "is_positions_corrupted", False)),
+        kill_switch=bool(mgr.state.get("kill_switch", False)),
     )
 
     # Evaluate Predictive Signal for Shadow Demo / Signal-Only Mode on verified web spot feeds
@@ -677,25 +1009,41 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
     predictive_signal = None
     if not timeframe_mismatch and not news_status.is_locked and chosen_sig is not None and chosen_sig.action != "HOLD":
         p_risk_dist = chosen_sig.risk_pips / 10.0
+        p_bar_win = classify_session_window(bar_ts_dt, strategy_name=chosen_sig.strategy_name, is_broker_spot=False)
+        p_wall_win = classify_session_window(now_utc_dt, strategy_name=chosen_sig.strategy_name, is_broker_spot=False) if os.environ.get("GATE1_CHECK_WALL_UTC", "1") == "1" else p_bar_win
+        p_caution_floor = max(p_bar_win["min_caution_floor_R"], p_wall_win["min_caution_floor_R"])
+
         p_min_exp_R = 0.15
         if chosen_sig.action == "BUY" and macro_snap.concordance_score <= -0.25:
             p_min_exp_R = 0.40
         elif chosen_sig.action == "SELL" and macro_snap.concordance_score >= 0.25:
             p_min_exp_R = 0.40
+        if not getattr(macro_snap, "is_live", False):
+            p_min_exp_R = max(p_min_exp_R, 0.25)
+        p_min_exp_R = max(p_min_exp_R, p_caution_floor)
+        if (chosen_sig.action == "BUY" and macro_snap.concordance_score <= -0.25) or (chosen_sig.action == "SELL" and macro_snap.concordance_score >= 0.25):
+            p_min_exp_R = max(p_min_exp_R, 0.40)
+
         p_rr = abs(chosen_sig.tp1 - chosen_sig.entry) / max(p_risk_dist, 0.50)
-        if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA":
+        p_cta_mom_ok, _ = check_h1_cta_momentum(df_h1_proc) if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else (True, "")
+        p_ml_eval_df = (
+            df_m15_proc
+            if (chosen_sig.strategy_name in ("SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK", "LIQUIDITY_SWEEP_REVERSAL") and df_m15_proc is not None and len(df_m15_proc) >= 20)
+            else df_proc
+        )
+        if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" and allow_cta_bypass:
             p_ml = FilterDecision(
                 decision="TAKE",
                 predicted_win_prob=0.65,
                 expected_R=0.25,
                 confidence_pct=65.0,
-                filter_reason="Bypassed M5 MLMetaFilter for H1 CTA TrendFollowingStrategy.",
+                filter_reason="Bypassed M5 MLMetaFilter for H1 CTA TrendFollowingStrategy (ALLOW_CTA_ML_BYPASS=1).",
             )
         else:
             p_ml = meta_filter.evaluate_candidate(
                 candidate_action=chosen_sig.action,
                 strategy_name=chosen_sig.strategy_name,
-                df_m5=df_proc,
+                df_m5=p_ml_eval_df if chosen_sig.strategy_name != "TREND_FOLLOWING_CTA" else df_proc,
                 h1_trend_bias=h1_trend_bias,
                 h1_dist_ema50=h1_dist_ema50,
                 risk_usd=max(1.0, p_risk_dist * 1.0),
@@ -717,28 +1065,78 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             p_eff_atr_bench = None
 
         p_max_hold_hours = 36.0 if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else None
-        p_edge_throttle = get_strategy_edge_throttle(chosen_sig.strategy_name)
+        p_edge_throttle = get_strategy_edge_throttle(chosen_sig.strategy_name, journal_path=active_journal_path)
 
-        p_quote = broker.get_symbol_quote(current_price)
-        shadow_eq = max(float(os.environ.get("SHADOW_DEMO_EQUITY", "5000.0")), broker.equity)
-        p_risk = risk_governor.review_trade(
+        p_quote = active_shadow_broker.get_symbol_quote(current_price)
+        shadow_eq = active_shadow_broker.equity
+        p_risk = active_risk_gov.review_trade(
             equity=shadow_eq,
             risk_pips=chosen_sig.risk_pips,
             stop_dist_usd=p_risk_dist,
             spread_price_usd=p_quote.spread_price_usd,
             current_spread_pips=p_quote.spread_pips,
-            open_positions_count=len(broker.open_positions),
+            open_positions_count=len(active_shadow_broker.open_positions),
+            daily_loss_R=active_daily_loss_R,
             session_hour=curr_hour,
             atr_current=p_eff_atr,
             conviction_score=p_ml.predicted_win_prob,
             news_status=news_status,
+            consecutive_losses=active_consec_losses,
             utc_dt=now_utc_dt,
             atr_benchmark=p_eff_atr_bench,
             strategy_risk_scale=p_edge_throttle,
         )
+        p_within_cap, p_cap_reason = _is_order_within_broker_capital(
+            target_broker=active_shadow_broker,
+            lots=p_risk.lot_size,
+            entry=chosen_sig.entry,
+            sl=chosen_sig.sl,
+            risk_gov=active_risk_gov,
+        )
+        p_eval_df = df_h1_proc if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else p_ml_eval_df
+        p_eval_tf = "H1" if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else ("M15" if p_eval_df is df_m15_proc else "M5")
+        p_spread_usd = float(spot_spread_pips_attr) * 0.10 if (spot_spread_pips_attr is not None and math.isfinite(float(spot_spread_pips_attr)) and float(spot_spread_pips_attr) >= 0) else float(p_quote.spread_price_usd)
+        p_gates = evaluate_8_gates(
+            is_live_mode=False,
+            feed_valid=feed_valid,
+            df_h1_available=(df_h1 is not None and not df_h1.empty),
+            timeframe_mismatch=timeframe_mismatch,
+            timeframe_mismatch_reason=timeframe_mismatch_reason,
+            is_broker_spot=is_broker_spot,
+            is_futures_proxy=m5_is_futures,
+            data_source=data_source,
+            spot_price=current_price,
+            bar_close=float(last_row["close"]),
+            atr_m5=atr_val,
+            bar_ts=bar_ts_dt,
+            utc_dt=wall_utc_for_gates,
+            strategy_name=chosen_sig.strategy_name,
+            action=chosen_sig.action,
+            sl=chosen_sig.sl,
+            bar_time_str=chosen_sig.bar_time,
+            last_h1_cta_bar_time=mgr.state.get("last_h1_cta_bar_time"),
+            h1_trend_bias=h1_trend_bias,
+            eval_df=p_eval_df,
+            eval_tf=p_eval_tf,
+            df_m5_proc=df_proc,
+            current_spread_usd=p_spread_usd,
+            news_status=news_status,
+            live_news=live_news,
+            forced_liq_tripped=forced_liq_tripped,
+            macro_snap=macro_snap,
+            ml_verdict=p_ml,
+            cta_momentum_ok=p_cta_mom_ok,
+            risk_approval=p_risk,
+            open_positions_count=len(active_shadow_broker.open_positions),
+            within_capital=p_within_cap,
+            capital_reason=p_cap_reason,
+            is_quarantined=bool(getattr(active_shadow_broker, "is_ledger_corrupted", False) or getattr(active_shadow_broker, "is_positions_corrupted", False)),
+            kill_switch=bool(mgr.state.get("kill_switch", False)),
+        )
         predictive_signal = {
             "action": chosen_sig.action,
             "strategy": chosen_sig.strategy_name,
+            "bar_time": chosen_sig.bar_time,
             "entry": chosen_sig.entry,
             "sl": chosen_sig.sl,
             "tp1": chosen_sig.tp1,
@@ -757,6 +1155,11 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
             "effective_risk_pct": p_risk.effective_risk_pct,
             "max_hold_hours": p_max_hold_hours,
             "is_shadow_only": not (is_broker_spot and data_source == "BROKER_MT5_SPOT"),
+            "confirmed": p_gates["confirmed"],
+            "failed_gate": p_gates["failed_gate"],
+            "veto_reason_code": p_gates["veto_reason_code"],
+            "session_window": p_gates["session_window"],
+            "gate_trace": p_gates["gate_trace"],
         }
 
     return {
@@ -800,12 +1203,19 @@ def analyze_with_6_master_upgrades(df: pd.DataFrame, mgr: ProductionRuntimeManag
         "live_news": live_news,
         "htf_levels": watchlist.get("htf_levels", {}),
         "max_hold_hours": max_hold_hours,
+        "bar_time": chosen_sig.bar_time if chosen_sig else str(last_ts),
+        "confirmed": live_gates["confirmed"],
+        "failed_gate": live_gates["failed_gate"],
+        "veto_reason_code": live_gates["veto_reason_code"],
+        "session_window": live_gates["session_window"],
+        "gate_trace": live_gates["gate_trace"],
         "predictive_signal": predictive_signal,
     }
 
 
 def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str:
-    # Promote validated predictive signal (Shadow Demo / Signal-Only) for Telegram display
+    # Promote validated predictive signal (Shadow Demo / Signal-Only) strictly when confirmed
+    strict_pipe = os.environ.get("STRICT_CONFIRMATION_PIPELINE", "1") == "1"
     ps = setup.get("predictive_signal")
     if (
         setup.get("action") == "HOLD"
@@ -813,6 +1223,7 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
         and ps.get("action") in ("BUY", "SELL")
         and ps.get("ml_decision") == "TAKE"
         and ps.get("risk_approved")
+        and (not strict_pipe or ps.get("confirmed") is True)
     ):
         setup = {
             **setup,
@@ -833,11 +1244,15 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
             "risk_veto": ps["risk_veto"],
             "k_vol": ps["k_vol"],
             "effective_risk_pct": ps["effective_risk_pct"],
+            "confirmed": ps.get("confirmed", False),
+            "failed_gate": ps.get("failed_gate"),
+            "veto_reason_code": ps.get("veto_reason_code"),
+            "session_window": ps.get("session_window", setup.get("session_window")),
             "confidence": round(ps["ml_win_prob"] * 100, 1),
-            "why": f"• 1. Strategy Engine: `{ps['strategy']}` ({ps['action']})\n• 2. Rationale: {ps['rationale']}\n• 3. Execution Mode: `SHADOW_SIGNAL (Real-Time Spot Feed — MT5 Disconnected)`",
+            "why": f"• 1. Strategy Engine: `{ps['strategy']}` ({ps['action']})\n• 2. Rationale: {ps['rationale']}\n• 3. Execution Mode: `CONFIRMED SHADOW SIGNAL (PAPER DEMO — MT5 Disconnected)`",
         }
         if "FORECAST" in title_prefix or "INSTANT" in title_prefix:
-            title_prefix = "⚡ PREDICTIVE AI SIGNAL (SHADOW DEMO)"
+            title_prefix = "⚡ CONFIRMED SHADOW SIGNAL (PAPER DEMO)"
 
     wl = setup.get("watchlist", {})
     sched = wl.get("timing_schedule", {})
@@ -969,6 +1384,12 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
 
             pred_eta = target_pool.get("eta_display", "APPROACHING")
             pred_tier_tag = f"[{target_pool.get('tier', 'TIER_1_INSTITUTIONAL')}]"
+            f_gate = setup.get("failed_gate")
+            v_code = setup.get("veto_reason_code")
+            if f_gate in ("GATE_1_SESSION", "GATE_2_NEWS", "GATE_3_VOLATILITY") or v_code == "KILL_SWITCH_ACTIVE":
+                readiness_lbl = f"BLOCKED ({f_gate}: {v_code})"
+            else:
+                readiness_lbl = f"UNCONFIRMED ({f_gate or 'AWAITING_CONFIRMATION'}: {v_code or 'NO_SIGNAL'})"
             pred_section = (
                 f"🔮 *PREDICTED NEXT TRADE SETUP (EXCLUSIVE SWEEP)*:\n"
                 f"• 🎯 *Target Pool*: `{target_pool['level_id']}` (`{target_pool['level_type']}`) {pred_tier_tag} at `${target_pool['price']:.2f}`\n"
@@ -978,7 +1399,7 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
                 f"• 🏁 *Predicted Take Profit 1 (TP1)*: `${pred_tp1:.2f}` (Session VWAP Fair Value)\n"
                 f"• 🚀 *Predicted Take Profit 2 (TP2)*: `${pred_tp2:.2f}` (Opposite Liquidity Pool Runner)\n"
                 f"• ⏳ *Estimated Sweep Arrival*: `{pred_eta}`\n"
-                f"• 🛡️ *Order Readiness*: `ARMED — Ready to fire on confirmed sweep rejection`\n\n"
+                f"• 🛡️ *Gate Status*: `{readiness_lbl}`\n\n"
             )
 
         return (
@@ -1003,6 +1424,11 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
     lot_disp = setup.get("lot_size", 0.01) if setup.get("lot_size", 0.0) > 0 else 0.01
     risk_usd_disp = setup.get("risk_usd", 0.50) if setup.get("risk_usd", 0.0) > 0 else 0.50
     risk_status_disp = "🟢 APPROVED" if setup.get("risk_approved") else f"⚠️ PAUSED ({setup.get('risk_veto')})"
+    gate_status_lbl = (
+        "CONFIRMED"
+        if setup.get("confirmed")
+        else f"UNCONFIRMED — VETOED AT {setup.get('failed_gate')}: {setup.get('veto_reason_code')}"
+    )
 
     return (
         f"{icon} *{title_prefix} ({setup['action']})*\n"
@@ -1028,8 +1454,9 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
         f"📊 *INSTITUTIONAL ANALYSIS*:\n"
         f"{setup['why']}\n"
         f"• *Signed Volume Proxy*: 🟢 {setup['buyer_pct']}% Buyers vs 🔴 {setup['seller_pct']}% Sellers\n"
-        f"• *Model Version*: Dual XGBoost + LightGBM (Causal H1 Aligned, 13,792 M5 Bars)\n"
-        f"• *Execution Engine*: Octa Shadow Broker (Floating Spread & 50ms Slippage)\n"
+        f"• *Gate Status*: `{gate_status_lbl}`\n"
+        f"• *Model*: Dual XGBoost + LightGBM (Isotonic Calibrated, $0.52 Cost Drag)\n"
+        f"• *Execution*: `{setup.get('data_source', 'UNKNOWN')}`\n"
         f"• *Signal Journal*: Logged to `reports/signal_journal.jsonl`\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
         f"💡 *Commands*: `/trade` | `/macro` | `/news` | `/pnl` | `/end` | `/start`"
@@ -1191,6 +1618,34 @@ def format_eod_wrap(broker: OctaBrokerAdapter, mgr: ProductionRuntimeManager, ne
     )
 
 
+def _normalize_telegram_chat_id(raw_chat_id: object) -> str:
+    if raw_chat_id is None or isinstance(raw_chat_id, bool):
+        return ""
+    return str(raw_chat_id).strip()
+
+
+def get_allowed_telegram_chat_ids() -> set[str]:
+    """Return normalized allowed Telegram chat IDs (fail-closed empty set if unconfigured)."""
+    allowed: set[str] = set()
+    for token in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(","):
+        cleaned = token.strip()
+        if cleaned:
+            allowed.add(cleaned)
+    for env_name in ("TELEGRAM_CHAT_ID", "CHAT_ID"):
+        val = os.getenv(env_name, "").strip()
+        if val:
+            allowed.add(val)
+    return allowed
+
+
+def is_valid_live_candle_feed(df: pd.DataFrame | None, min_bars: int = 30) -> bool:
+    """Validate that a live candle feed has enough bars and a finite positive latest close."""
+    if df is None or df.empty or len(df) < min_bars or "close" not in df.columns:
+        return False
+    last_close = pd.to_numeric(pd.Series([df["close"].iloc[-1]]), errors="coerce").iloc[0]
+    return not pd.isna(last_close) and bool(np.isfinite(float(last_close))) and float(last_close) > 0.0
+
+
 def robust_send_telegram(token: str, chat_id: str | int, text: str, reply_markup: dict | None = None) -> bool:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
@@ -1223,24 +1678,518 @@ def get_fast_m5() -> pd.DataFrame:
     now_m5 = time.time()
     if _M5_USER_CACHE["df"] is not None and (now_m5 - _M5_USER_CACHE["timestamp"]) < 5.0:
         return _M5_USER_CACHE["df"]
-    fresh_df = fetch_live_candles("XAUUSD", "M5", 250)
+    fresh_df = fetch_live_candles("XAUUSD", "M5", 300)
     if fresh_df is not None and not fresh_df.empty:
         _M5_USER_CACHE["df"] = fresh_df
         _M5_USER_CACHE["timestamp"] = now_m5
     return fresh_df if (fresh_df is not None and not fresh_df.empty) else _M5_USER_CACHE.get("df")
 
 
+def handle_telegram_update(
+    upd: dict,
+    token: str,
+    mgr: ProductionRuntimeManager,
+    subscribers: set[str],
+    allowed_chat_ids: set[str] | None = None,
+    broker_inst: OctaBrokerAdapter | None = None,
+    shadow_broker_inst: OctaBrokerAdapter | None = None,
+) -> bool:
+    """Process a single Telegram update after enforcing fail-closed chat_id allowlist."""
+    if not isinstance(upd, dict):
+        return False
+
+    if allowed_chat_ids is None:
+        allowed_ids = get_allowed_telegram_chat_ids()
+    else:
+        allowed_ids = {
+            norm
+            for cid in allowed_chat_ids
+            if (norm := _normalize_telegram_chat_id(cid))
+        }
+
+    active_broker = broker_inst if broker_inst is not None else broker
+    base_url = f"https://api.telegram.org/bot{token}"
+
+    # A. Handle Interactive Inline Keyboard Button Clicks
+    if "callback_query" in upd:
+        cq = upd.get("callback_query") or {}
+        cq_id = cq.get("id")
+        chat_obj = (cq.get("message") or {}).get("chat") or {}
+        raw_chat_id = chat_obj.get("id")
+        u_chat = _normalize_telegram_chat_id(raw_chat_id)
+        c_data = cq.get("data", "")
+
+        if not u_chat or u_chat not in allowed_ids:
+            logger.warning("Unauthorized Telegram callback_query rejected from chat_id=%r", raw_chat_id)
+            return False
+
+        # Acknowledge callback only after authorization succeeds
+        if cq_id is not None:
+            try:
+                requests.post(f"{base_url}/answerCallbackQuery", json={"callback_query_id": cq_id, "cache_time": 1}, timeout=2)
+            except Exception:
+                pass
+
+        subscribers.add(u_chat)
+
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+
+        if c_data == "cmd_signal":
+            robust_send_telegram(token, u_chat, format_card(setup, "INSTANT MASTER SETUP"), reply_markup=get_institutional_keyboard())
+        elif c_data == "cmd_pulse":
+            robust_send_telegram(token, u_chat, format_telemetry_pulse(setup, active_broker, mgr), reply_markup=get_institutional_keyboard())
+        elif c_data == "cmd_liquidity":
+            robust_send_telegram(token, u_chat, format_liquidity_card(setup.get("watchlist", {})), reply_markup=get_institutional_keyboard())
+        elif c_data == "cmd_macro":
+            robust_send_telegram(token, u_chat, format_macro_card(setup.get("macro_snapshot")), reply_markup=get_institutional_keyboard())
+        elif c_data == "cmd_news":
+            robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status"), setup.get("live_news")), reply_markup=get_institutional_keyboard())
+        elif c_data == "cmd_pnl":
+            robust_send_telegram(token, u_chat, format_pnl_card(active_broker, mgr), reply_markup=get_institutional_keyboard())
+        return True
+
+    # B. Handle Text Commands
+    msg = upd.get("message") or {}
+    if not msg:
+        return False
+    chat_obj = msg.get("chat") or {}
+    raw_chat_id = chat_obj.get("id")
+    u_chat = _normalize_telegram_chat_id(raw_chat_id)
+    text = (msg.get("text") or "").strip().lower()
+
+    if not u_chat or u_chat not in allowed_ids:
+        logger.warning("Unauthorized Telegram message rejected from chat_id=%r", raw_chat_id)
+        return False
+
+    if not text:
+        return False
+
+    # Register this authorized chat for continuous alerts
+    subscribers.add(u_chat)
+
+    if text.startswith("/kill"):
+        mgr.state["kill_switch"] = True
+        mgr.set_alerts(False)
+        robust_send_telegram(token, u_chat, "🛑 *KILL-SWITCH ENGAGED*\nAll confirmed signal alerts & new entries are halted. Send `/unkill` to re-arm.")
+        return True
+
+    if text.startswith("/unkill"):
+        mgr.state["kill_switch"] = False
+        mgr.set_alerts(True)
+        robust_send_telegram(token, u_chat, "✅ *KILL-SWITCH CLEARED*\nConfirmed-only 8-gate scanner is re-armed.")
+        return True
+
+    if text.startswith("/start"):
+        mgr.set_alerts(True)
+        start_ack = (
+            "🟢 *JPMORGAN INSTITUTIONAL 24/7 DESK ACTIVATED!*\n\n"
+            "Running with Macro Compass, Economic News Blackout & HTF Pools.\n"
+            "You will receive automatic alerts on verified institutional setups.\n\n"
+            "Send `/end` at any time to pause alerts."
+        )
+        robust_send_telegram(token, u_chat, start_ack, reply_markup=get_institutional_keyboard())
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        robust_send_telegram(token, u_chat, format_card(setup, "LIVE MARKET SETUP"), reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/end") or text.startswith("/stop"):
+        mgr.set_alerts(False)
+        end_ack = (
+            "🔴 *24/7 AUTOMATIC ALERTS PAUSED*\n\n"
+            "Continuous background alerts are now paused.\n"
+            "• Tap `/trade` anytime for on-demand signals.\n"
+            "• Tap `/start` to resume 24/7 automated alerts."
+        )
+        robust_send_telegram(token, u_chat, end_ack, reply_markup=get_institutional_keyboard())
+
+    elif any(text.startswith(c) for c in ["/prediction", "/predict", "/trade", "/signal", "/next", "/entry"]):
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        robust_send_telegram(token, u_chat, format_card(setup, "INSTANT MASTER SETUP"), reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/macro"):
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        robust_send_telegram(token, u_chat, format_macro_card(setup.get("macro_snapshot")), reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/news"):
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status"), setup.get("live_news")), reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/liquidity"):
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        robust_send_telegram(token, u_chat, format_liquidity_card(setup.get("watchlist", {})), reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/pnl"):
+        robust_send_telegram(token, u_chat, format_pnl_card(active_broker, mgr), reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/pulse"):
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        pulse_card = format_telemetry_pulse(setup, active_broker, mgr)
+        robust_send_telegram(token, u_chat, pulse_card, reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/status") or text.startswith("/learn"):
+        df = get_fast_m5()
+        setup = analyze_with_6_master_upgrades(df, mgr)
+        active_shadow = shadow_broker_inst if shadow_broker_inst is not None else shadow_broker
+        is_mt5 = bool(getattr(active_broker, "is_mt5_live", False))
+        acct_label = "Octa MT5 Live Verified" if is_mt5 else "Octa Shadow Demo - Paper Simulation"
+        shadow_line = ""
+        if active_shadow is not None and active_shadow is not active_broker and not is_mt5:
+            shadow_line = f"• *Shadow Demo Equity*: ${active_shadow.equity:.2f} (Paper Simulation)\n"
+        status_text = (
+            f"📊 *JPMORGAN INSTITUTIONAL ENGINE STATUS*\n\n"
+            f"• *24/7 Alerts Mode*: {'🟢 ACTIVE' if mgr.is_alerts_enabled() else '🔴 PAUSED'}\n"
+            f"• *Live Gold Price*: `${setup['price']:.2f}`\n"
+            f"• *Current Bias*: `{setup['action']}`\n"
+            f"• *Session Window*: `{setup['session']}`\n"
+            f"• *Structure Regime*: `{setup['regime']}`\n"
+            f"• *Macro Regime*: `{setup.get('macro_snapshot').regime if setup.get('macro_snapshot') else 'N/A'}`\n"
+            f"• *News Blackout*: `{'LOCKED' if setup.get('news_status') and setup.get('news_status').is_locked else 'CLEAR'}`\n"
+            f"• *Verified Win Rate*: `{mgr.state['win_rate_pct']}%` ({mgr.state['wins']}W / {mgr.state['losses']}L)\n"
+            f"• *Volume Delta*: 🟢 {setup['buyer_pct']}% vs 🔴 {setup['seller_pct']}%\n"
+            f"• *Account Equity*: ${active_broker.equity:.2f} ({acct_label})\n"
+            f"{shadow_line}\n"
+            f"Continuous online learning active."
+        )
+        robust_send_telegram(token, u_chat, status_text, reply_markup=get_institutional_keyboard())
+
+    elif text.startswith("/audit"):
+        recent = mgr.state.get("pending_trades", [])[-5:]
+        if not recent:
+            resp_text = "📊 *NO TRADES CURRENTLY IN AUDIT BUFFER.*"
+        else:
+            resp_text = "📊 *RECENT PREDICTION vs ACTUAL AUDIT:*\n━━━━━━━━━━━━━━━━━━━\n"
+            for t in reversed(recent):
+                act = t["action"]
+                entry = t["entry"]
+                st = t["status"]
+                st_icon = "🟢 WIN" if st == "WIN" else ("🔒 BE" if st == "BE_EXIT" else ("🔴 LOSS" if st == "LOSS" else "⏳ OPEN"))
+                resp_text += f"• `{act}` @ `${entry:.2f}` ➔ {st_icon} (Confidence: {t.get('confidence', 80)}%)\n"
+            resp_text += f"\n• *Verified Record*: `{mgr.state['win_rate_pct']}%` ({mgr.state['wins']}W / {mgr.state['losses']}L)\n"
+            resp_text += "• Ground-truth saved to `reports/live_predictions_audit.jsonl`."
+        robust_send_telegram(token, u_chat, resp_text)
+
+    elif text.startswith("/demo") or text.startswith("/performance") or text.startswith("/stats"):
+        if shadow_broker_inst is not None:
+            demo_target = active_broker if getattr(active_broker, "is_mt5_live", False) else shadow_broker_inst
+        elif broker_inst is not None:
+            demo_target = active_broker
+        else:
+            demo_target = active_broker if getattr(active_broker, "is_mt5_live", False) else shadow_broker
+        perf = demo_target.get_performance_summary()
+        active_pos = list(demo_target.open_positions.values())
+        active_text = "None (Flat)" if not active_pos else f"{active_pos[0].side} {active_pos[0].lots} lots @ {active_pos[0].open_price:.2f}"
+        audit_csv_rel = "reports/octa_demo_trades.csv" if demo_target is active_broker else "reports/octa_shadow_trades.csv"
+        demo_msg = (
+            "🏦 *OCTA TRADER FORWARD DEMO PERFORMANCE*\n"
+            "━━━━━━━━━━━━━━━━━━━\n"
+            f"• *Account Balance*: `${perf.get('account_equity', demo_target.equity):.2f}`\n"
+            f"• *Active Position*: `{active_text}`\n"
+            f"• *Total Completed Trades*: `{perf.get('total_trades', 0)}`\n"
+            f"• *Win Rate*: `{perf.get('win_rate_pct', 0.0)}%` ({perf.get('wins', 0)}W / {perf.get('losses', 0)}L / {perf.get('break_even', 0)}BE)\n"
+            f"• *Profit Factor*: `{perf.get('profit_factor', 0.0)}`\n"
+            f"• *Net PnL*: `${perf.get('net_pnl_usd', 0.0):+.2f}`\n"
+            f"• *Gross Profit*: `${perf.get('gross_profit_usd', 0.0):.2f}` | Gross Loss: `${perf.get('gross_loss_usd', 0.0):.2f}`\n\n"
+            "🔬 *Execution Mechanics*:\n"
+            "• Broker-matched XAUUSD contract (100 oz, 0.01 lot)\n"
+            "• Floating spread (24 pips) + 50ms slippage model\n"
+            "• Same-bar conservative stop-loss resolution\n"
+            "• Dynamic Break-Even trigger at +20 pips\n"
+            f"📁 Audit log: `{audit_csv_rel}`"
+        )
+        robust_send_telegram(token, u_chat, demo_msg)
+
+    elif text.startswith("/help"):
+        help_text = (
+            "📖 *COMMAND GUIDE:*\n"
+            "• `/trade` - Instant 6-pillar trade card (Entry, SL, TP, BE)\n"
+            "• `/demo`  - Live Octa demo forward-test performance & PnL\n"
+            "• `/audit` - Recent prediction vs actual accuracy log\n"
+            "• `/status`- Check current market regime & win rate\n"
+            "• `/start` - Activate 24/7 continuous notifications\n"
+            "• `/end`   - Stop / pause continuous notifications"
+        )
+        robust_send_telegram(token, u_chat, help_text)
+
+    return True
+
+
+def process_scanner_cycle(
+    df: pd.DataFrame,
+    mgr: ProductionRuntimeManager,
+    broker_inst: OctaBrokerAdapter | None = None,
+    shadow_broker_inst: OctaBrokerAdapter | None = None,
+    risk_gov: RiskGovernor | None = None,
+    journal: SignalJournal | None = None,
+    token: str | None = None,
+    subscribers: set[str] | None = None,
+    now_utc: datetime | None = None,
+    send_notifications: bool = True,
+) -> dict:
+    active_broker = broker_inst if broker_inst is not None else broker
+    active_shadow_broker = shadow_broker_inst if shadow_broker_inst is not None else shadow_broker
+    active_risk_gov = risk_gov if risk_gov is not None else risk_governor
+    active_journal = journal if journal is not None else signal_journal
+    active_subs = subscribers if subscribers is not None else set()
+
+    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+
+    if not is_valid_live_candle_feed(df, min_bars=30):
+        logger.warning("Live candle feed unavailable or invalid (non-positive close or insufficient bars). Skipping cycle safely.")
+        return {
+            "status": "INVALID_FEED",
+            "candle_bar_time": None,
+            "ticked": False,
+            "should_alert": False,
+            "is_actionable": False,
+            "executed_pos": None,
+            "closed_positions": [],
+            "signal_id": None,
+            "setup": None,
+        }
+
+    last_row = df.iloc[-1]
+    candle_bar_time = pd.to_datetime(last_row["timestamp"]).floor("5min").strftime("%Y-%m-%d %H:%M:00")
+    bar_high = float(last_row["high"])
+    bar_low = float(last_row["low"])
+    current_close = float(df.attrs.get("regular_market_price", last_row["close"]))
+
+    # 1. Deduplicated per-closed-candle Octa Broker Tick & Legacy Audit Evaluation (F5)
+    ticked_this_cycle = False
+    closed_positions_processed: list[BrokerPosition] = []
+    if candle_bar_time != mgr.state.get("last_ticked_candle"):
+        ticked_this_cycle = True
+        brokers_to_tick = [active_broker]
+        if active_shadow_broker is not None and active_shadow_broker is not active_broker:
+            brokers_to_tick.append(active_shadow_broker)
+
+        for b_inst in brokers_to_tick:
+            b_events = b_inst.on_tick(
+                bar_high,
+                bar_low,
+                float(last_row["close"]),
+                now_utc=ref_now,
+                candle_time=candle_bar_time,
+            )
+            for ev in b_events:
+                logger.info("Octa Broker Event: %s", ev)
+                if send_notifications and token:
+                    for cid in list(active_subs):
+                        robust_send_telegram(token, cid, f"⚡ *OCTA DEMO EXECUTION EVENT*\n━━━━━━━━━━━━━━━━━━━\n{ev}")
+            for closed_pos in getattr(b_inst, "last_closed_positions", []):
+                outcome = _derive_trade_outcome(closed_pos)
+                exit_px = float(closed_pos.close_price if closed_pos.close_price is not None else current_close)
+                active_journal.log_trade_resolution(
+                    signal_id=closed_pos.signal_id or closed_pos.ticket,
+                    outcome=outcome,
+                    exit_price=exit_px,
+                    net_pnl_usd=float(closed_pos.pnl_usd),
+                    net_R=float(closed_pos.pnl_R),
+                    strategy_name=closed_pos.strategy_name or "",
+                )
+                record_closed_position_risk(
+                    closed_pos,
+                    mgr,
+                    active_risk_gov,
+                    now_utc=ref_now,
+                )
+                closed_positions_processed.append(closed_pos)
+
+        update_note = mgr.update_from_candle(bar_high, bar_low, current_close)
+        if update_note:
+            logger.info("Master Learner Audit Event: %s", update_note)
+
+        mgr.state["last_ticked_candle"] = candle_bar_time
+        mgr.save_state()
+
+    # 2. Signal Analysis, Journal Logging & Capital-Aligned Execution (F1, F2, F3)
+    setup = None
+    should_alert = False
+    is_actionable = False
+    is_live_actionable = False
+    is_shadow_actionable = False
+    executed_pos: BrokerPosition | None = None
+    sig_id: str | None = None
+
+    if mgr.is_alerts_enabled():
+        setup = analyze_with_6_master_upgrades(
+            df,
+            mgr,
+            broker_inst=active_broker,
+            shadow_broker_inst=active_shadow_broker,
+            risk_gov=active_risk_gov,
+            journal_path=active_journal.journal_file,
+            now_utc=ref_now,
+        )
+        should_alert = candle_bar_time != mgr.state.get("last_alerted_candle")
+        if should_alert:
+            strict_pipe = os.environ.get("STRICT_CONFIRMATION_PIPELINE", "1") == "1"
+            ps = setup.get("predictive_signal")
+            is_live_actionable = bool(
+                setup.get("risk_approved")
+                and setup.get("ml_decision") == "TAKE"
+                and setup.get("action") in ("BUY", "SELL")
+                and (not strict_pipe or setup.get("confirmed") is True)
+            )
+            is_shadow_actionable = bool(
+                not is_live_actionable
+                and ps
+                and ps.get("action") in ("BUY", "SELL")
+                and ps.get("risk_approved")
+                and ps.get("ml_decision") == "TAKE"
+                and (not strict_pipe or ps.get("confirmed") is True)
+            )
+            is_actionable = is_live_actionable or is_shadow_actionable
+
+            if is_live_actionable:
+                journal_src = setup
+            elif is_shadow_actionable:
+                journal_src = ps
+            elif ps is not None:
+                journal_src = ps
+            else:
+                journal_src = setup
+
+            sig_id = active_journal.log_signal_decision(
+                strategy_name=journal_src.get("strategy", "H1_TREND_PULLBACK"),
+                action=journal_src.get("action", "HOLD"),
+                entry=journal_src.get("entry", 0.0),
+                sl=journal_src.get("sl", 0.0),
+                tp1=journal_src.get("tp1", 0.0),
+                tp2=journal_src.get("tp2", 0.0),
+                risk_pips=journal_src.get("risk_pips", 45.0),
+                predicted_win_prob=journal_src.get("ml_win_prob", 0.45),
+                expected_R=journal_src.get("ml_expected_R", 0.10),
+                ml_decision=journal_src.get("ml_decision", "ABSTAIN"),
+                risk_approved=bool(journal_src.get("risk_approved", False)),
+                risk_lot_size=journal_src.get("lot_size", 0.0),
+                risk_usd=journal_src.get("risk_usd", 0.0),
+                veto_reason=journal_src.get("risk_veto"),
+                bar_timestamp=candle_bar_time,
+                confirmed=bool(journal_src.get("confirmed", False)),
+                failed_gate=journal_src.get("failed_gate"),
+                veto_reason_code=journal_src.get("veto_reason_code"),
+                session_window=journal_src.get("session_window"),
+                gate_trace=journal_src.get("gate_trace"),
+            )
+
+            if is_actionable:
+                exec_src = setup if is_live_actionable else ps
+                target_broker = active_broker if is_live_actionable else active_shadow_broker
+                card_title = "⚡ CONFIRMED LIVE SIGNAL" if is_live_actionable else "⚡ CONFIRMED SHADOW SIGNAL (PAPER DEMO)"
+                if send_notifications and token:
+                    card = format_card(setup, card_title)
+                    for cid in list(active_subs):
+                        robust_send_telegram(token, cid, card, reply_markup=get_institutional_keyboard())
+
+                if len(target_broker.open_positions) == 0:
+                    within_cap, cap_reason = _is_order_within_broker_capital(
+                        target_broker=target_broker,
+                        lots=exec_src.get("lot_size", 0.0),
+                        entry=exec_src["entry"],
+                        sl=exec_src["sl"],
+                        risk_gov=active_risk_gov,
+                    )
+                    if not within_cap:
+                        logger.critical(
+                            "CAPITAL GUARD BLOCKED ORDER on %s (equity=$%.2f): %s",
+                            target_broker.mode, target_broker.equity, cap_reason,
+                        )
+                    else:
+                        executed_pos = target_broker.execute_order(
+                            side=exec_src["action"],
+                            lots=exec_src.get("lot_size", 0.01),
+                            current_price=exec_src["entry"],
+                            sl=exec_src["sl"],
+                            tp1=exec_src["tp1"],
+                            tp2=exec_src["tp2"],
+                            max_hold_hours=exec_src.get("max_hold_hours"),
+                            signal_id=sig_id,
+                            strategy_name=exec_src.get("strategy", ""),
+                            candle_time=candle_bar_time,
+                        )
+                        if executed_pos:
+                            mgr.record_prediction(
+                                action=exec_src["action"],
+                                entry=exec_src["entry"],
+                                sl=exec_src["sl"],
+                                tp1=exec_src["tp1"],
+                                tp2=exec_src["tp2"],
+                                bar_time=candle_bar_time,
+                                confidence=round(exec_src.get("ml_win_prob", 0.65) * 100, 1) if not is_live_actionable else setup["confidence"],
+                                rsi=setup["rsi"],
+                                be_trigger=exec_src.get("be_trigger"),
+                            )
+                            if exec_src.get("strategy") == "TREND_FOLLOWING_CTA":
+                                mgr.state["last_h1_cta_bar_time"] = exec_src.get("bar_time", candle_bar_time)
+                            if hasattr(target_broker, "get_performance_summary"):
+                                perf = target_broker.get_performance_summary()
+                                mgr.state["wins"] = int(perf.get("wins", mgr.state.get("wins", 0)))
+                                mgr.state["losses"] = int(perf.get("losses", mgr.state.get("losses", 0)))
+                                mgr.state["win_rate_pct"] = float(perf.get("win_rate_pct", mgr.state.get("win_rate_pct", 0.0)))
+                            logger.info(
+                                "Octa %s executed order %s (%s %.2f lots @ %.2f) [sig=%s]",
+                                target_broker.mode, executed_pos.ticket, exec_src["action"],
+                                executed_pos.lots, executed_pos.open_price, sig_id,
+                            )
+                logger.info(
+                    "Dispatched %s (%s) [ID: %s] at %.2f (E[R]: +%.2fR)",
+                    card_title, exec_src["action"], sig_id, setup["price"], exec_src.get("ml_expected_R", 0.0),
+                )
+            else:
+                if os.environ.get("ENABLE_UNCONFIRMED_FORECAST_BROADCAST", "0") == "1" and send_notifications and token:
+                    card = format_card(setup, "🔮 INSTITUTIONAL PREDICTIVE FORECAST")
+                    for cid in list(active_subs):
+                        robust_send_telegram(token, cid, card, reply_markup=get_institutional_keyboard())
+                    logger.info("Dispatched unconfirmed forecast for %s to %d subscriber(s)", candle_bar_time, len(active_subs))
+                else:
+                    logger.info(
+                        "Suppressed unconfirmed 5m broadcast for %s (failed_gate=%s, code=%s)",
+                        candle_bar_time, journal_src.get("failed_gate"), journal_src.get("veto_reason_code"),
+                    )
+
+            mgr.state["last_alerted_candle"] = candle_bar_time
+            mgr.save_state()
+
+    return {
+        "status": "OK",
+        "candle_bar_time": candle_bar_time,
+        "ticked": ticked_this_cycle,
+        "should_alert": should_alert,
+        "is_actionable": is_actionable,
+        "is_live_actionable": is_live_actionable,
+        "is_shadow_actionable": is_shadow_actionable,
+        "executed_pos": executed_pos,
+        "closed_positions": closed_positions_processed,
+        "signal_id": sig_id,
+        "setup": setup,
+    }
+
+
 def run_24_7_service():
     token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN")
-    primary_chat_id = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID")
-    if not token or not primary_chat_id:
-        logger.error("Missing BOT_TOKEN or CHAT_ID in .env")
+    allowed_chat_ids = get_allowed_telegram_chat_ids()
+    if not token or not allowed_chat_ids:
+        logger.error("Missing BOT_TOKEN or allowed Telegram chat IDs in .env")
         return
 
-    # Track all active chat subscribers dynamically
-    subscribers = {str(primary_chat_id)}
+    # Track all active authorized chat subscribers dynamically
+    primary_chat_id = (os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID") or "").strip()
+    subscribers = {primary_chat_id} if primary_chat_id else set(allowed_chat_ids)
 
     mgr = ProductionRuntimeManager()
+    sync_target = broker if getattr(broker, "is_mt5_live", False) else shadow_broker
+    sync_risk_breakers_on_startup(mgr, sync_target, risk_governor)
+
     base_url = f"https://api.telegram.org/bot{token}"
     last_update_id = 0
     last_scan_time = 0
@@ -1270,185 +2219,29 @@ def run_24_7_service():
 
     while True:
         try:
-            # 1. Telegram Inbound Commands & Callback Queries
-            try:
-                up_url = f"{base_url}/getUpdates?offset={last_update_id + 1}&timeout=1"
-                resp = requests.get(up_url, timeout=5)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if data.get("ok"):
-                        for upd in data.get("result", []):
-                            last_update_id = upd["update_id"]
-
-                            # A. Handle Interactive Inline Keyboard Button Clicks
-                            if "callback_query" in upd:
-                                cq = upd["callback_query"]
-                                cq_id = cq["id"]
-                                u_chat = str(cq.get("message", {}).get("chat", {}).get("id"))
-                                c_data = cq.get("data", "")
-
-                                # Acknowledge callback immediately for instant UI response
-                                try:
-                                    requests.post(f"{base_url}/answerCallbackQuery", json={"callback_query_id": cq_id, "cache_time": 1}, timeout=2)
-                                except Exception:
-                                    pass
-
-                                if not u_chat:
-                                    continue
-                                subscribers.add(u_chat)
-
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-
-                                if c_data == "cmd_signal":
-                                    robust_send_telegram(token, u_chat, format_card(setup, "INSTANT MASTER SETUP"), reply_markup=get_institutional_keyboard())
-                                elif c_data == "cmd_pulse":
-                                    robust_send_telegram(token, u_chat, format_telemetry_pulse(setup, broker, mgr), reply_markup=get_institutional_keyboard())
-                                elif c_data == "cmd_liquidity":
-                                    robust_send_telegram(token, u_chat, format_liquidity_card(setup.get("watchlist", {})), reply_markup=get_institutional_keyboard())
-                                elif c_data == "cmd_macro":
-                                    robust_send_telegram(token, u_chat, format_macro_card(setup.get("macro_snapshot")), reply_markup=get_institutional_keyboard())
-                                elif c_data == "cmd_news":
-                                    robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status"), setup.get("live_news")), reply_markup=get_institutional_keyboard())
-                                elif c_data == "cmd_pnl":
-                                    robust_send_telegram(token, u_chat, format_pnl_card(broker, mgr), reply_markup=get_institutional_keyboard())
-                                continue
-
-                            # B. Handle Text Commands
-                            msg = upd.get("message", {})
-                            u_chat = str(msg.get("chat", {}).get("id"))
-                            text = msg.get("text", "").strip().lower()
-
-                            if not u_chat or not text:
-                                continue
-
-                            # Register this chat for continuous alerts
-                            subscribers.add(u_chat)
-
-                            if text.startswith("/start"):
-                                mgr.set_alerts(True)
-                                start_ack = (
-                                    "🟢 *JPMORGAN INSTITUTIONAL 24/7 DESK ACTIVATED!*\n\n"
-                                    "Running with Macro Compass, Economic News Blackout & HTF Pools.\n"
-                                    "You will receive automatic alerts on verified institutional setups.\n\n"
-                                    "Send `/end` at any time to pause alerts."
+            # 1. Telegram Inbound Commands & Callback Queries (set ENABLE_INLINE_TELEGRAM_POLLER=0 if running telegram_control_bot.py separately)
+            if os.environ.get("ENABLE_INLINE_TELEGRAM_POLLER", "1") == "1":
+                try:
+                    up_url = f"{base_url}/getUpdates?offset={last_update_id + 1}&timeout=1"
+                    resp = requests.get(up_url, timeout=5)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if data.get("ok"):
+                            current_allowed = get_allowed_telegram_chat_ids()
+                            for upd in data.get("result", []):
+                                last_update_id = upd["update_id"]
+                                handle_telegram_update(
+                                    upd=upd,
+                                    token=token,
+                                    mgr=mgr,
+                                    subscribers=subscribers,
+                                    allowed_chat_ids=current_allowed,
+                                    broker_inst=broker,
+                                    shadow_broker_inst=shadow_broker,
                                 )
-                                robust_send_telegram(token, u_chat, start_ack, reply_markup=get_institutional_keyboard())
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                robust_send_telegram(token, u_chat, format_card(setup, "LIVE MARKET SETUP"), reply_markup=get_institutional_keyboard())
 
-                            elif text.startswith("/end") or text.startswith("/stop"):
-                                mgr.set_alerts(False)
-                                end_ack = (
-                                    "🔴 *24/7 AUTOMATIC ALERTS PAUSED*\n\n"
-                                    "Continuous background alerts are now paused.\n"
-                                    "• Tap `/trade` anytime for on-demand signals.\n"
-                                    "• Tap `/start` to resume 24/7 automated alerts."
-                                )
-                                robust_send_telegram(token, u_chat, end_ack, reply_markup=get_institutional_keyboard())
-
-                            elif any(text.startswith(c) for c in ["/prediction", "/predict", "/trade", "/signal", "/next", "/entry"]):
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                robust_send_telegram(token, u_chat, format_card(setup, "INSTANT MASTER SETUP"), reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/macro"):
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                robust_send_telegram(token, u_chat, format_macro_card(setup.get("macro_snapshot")), reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/news"):
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                robust_send_telegram(token, u_chat, format_news_card(setup.get("news_status"), setup.get("live_news")), reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/liquidity"):
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                robust_send_telegram(token, u_chat, format_liquidity_card(setup.get("watchlist", {})), reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/pnl"):
-                                robust_send_telegram(token, u_chat, format_pnl_card(broker, mgr), reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/pulse"):
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                pulse_card = format_telemetry_pulse(setup, broker, mgr)
-                                robust_send_telegram(token, u_chat, pulse_card, reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/status") or text.startswith("/learn"):
-                                df = get_fast_m5()
-                                setup = analyze_with_6_master_upgrades(df, mgr)
-                                status_text = (
-                                    f"📊 *JPMORGAN INSTITUTIONAL ENGINE STATUS*\n\n"
-                                    f"• *24/7 Alerts Mode*: {'🟢 ACTIVE' if mgr.is_alerts_enabled() else '🔴 PAUSED'}\n"
-                                    f"• *Live Gold Price*: `${setup['price']:.2f}`\n"
-                                    f"• *Current Bias*: `{setup['action']}`\n"
-                                    f"• *Session Window*: `{setup['session']}`\n"
-                                    f"• *Structure Regime*: `{setup['regime']}`\n"
-                                    f"• *Macro Regime*: `{setup.get('macro_snapshot').regime if setup.get('macro_snapshot') else 'N/A'}`\n"
-                                    f"• *News Blackout*: `{'LOCKED' if setup.get('news_status') and setup.get('news_status').is_locked else 'CLEAR'}`\n"
-                                    f"• *Verified Win Rate*: `{mgr.state['win_rate_pct']}%` ({mgr.state['wins']}W / {mgr.state['losses']}L)\n"
-                                    f"• *Volume Delta*: 🟢 {setup['buyer_pct']}% vs 🔴 {setup['seller_pct']}%\n"
-                                    f"• *Account Equity*: ${broker.equity:.2f} (Octa Real Verified)\n\n"
-                                    f"Continuous online learning active."
-                                )
-                                robust_send_telegram(token, u_chat, status_text, reply_markup=get_institutional_keyboard())
-
-                            elif text.startswith("/audit"):
-                                recent = mgr.state.get("pending_trades", [])[-5:]
-                                if not recent:
-                                    resp_text = "📊 *NO TRADES CURRENTLY IN AUDIT BUFFER.*"
-                                else:
-                                    resp_text = "📊 *RECENT PREDICTION vs ACTUAL AUDIT:*\n━━━━━━━━━━━━━━━━━━━\n"
-                                    for t in reversed(recent):
-                                        act = t["action"]
-                                        entry = t["entry"]
-                                        st = t["status"]
-                                        st_icon = "🟢 WIN" if st == "WIN" else ("🔒 BE" if st == "BE_EXIT" else ("🔴 LOSS" if st == "LOSS" else "⏳ OPEN"))
-                                        resp_text += f"• `{act}` @ `${entry:.2f}` ➔ {st_icon} (Confidence: {t.get('confidence', 80)}%)\n"
-                                    resp_text += f"\n• *Verified Record*: `{mgr.state['win_rate_pct']}%` ({mgr.state['wins']}W / {mgr.state['losses']}L)\n"
-                                    resp_text += "• Ground-truth saved to `reports/live_predictions_audit.jsonl`."
-                                robust_send_telegram(token, u_chat, resp_text)
-
-                            elif text.startswith("/demo") or text.startswith("/performance") or text.startswith("/stats"):
-                                perf = broker.get_performance_summary()
-                                active_pos = list(broker.open_positions.values())
-                                active_text = "None (Flat)" if not active_pos else f"{active_pos[0].side} {active_pos[0].lots} lots @ {active_pos[0].open_price:.2f}"
-                                demo_msg = (
-                                    "🏦 *OCTA TRADER FORWARD DEMO PERFORMANCE*\n"
-                                    "━━━━━━━━━━━━━━━━━━━\n"
-                                    f"• *Account Balance*: `${perf.get('account_equity', broker.equity):.2f}`\n"
-                                    f"• *Active Position*: `{active_text}`\n"
-                                    f"• *Total Completed Trades*: `{perf.get('total_trades', 0)}`\n"
-                                    f"• *Win Rate*: `{perf.get('win_rate_pct', 0.0)}%` ({perf.get('wins', 0)}W / {perf.get('losses', 0)}L / {perf.get('break_even', 0)}BE)\n"
-                                    f"• *Profit Factor*: `{perf.get('profit_factor', 0.0)}`\n"
-                                    f"• *Net PnL*: `${perf.get('net_pnl_usd', 0.0):+.2f}`\n"
-                                    f"• *Gross Profit*: `${perf.get('gross_profit_usd', 0.0):.2f}` | Gross Loss: `${perf.get('gross_loss_usd', 0.0):.2f}`\n\n"
-                                    "🔬 *Execution Mechanics*:\n"
-                                    "• Broker-matched XAUUSD contract (100 oz, 0.01 lot)\n"
-                                    "• Floating spread (24 pips) + 50ms slippage model\n"
-                                    "• Same-bar conservative stop-loss resolution\n"
-                                    "• Dynamic Break-Even trigger at +20 pips\n"
-                                    "📁 Audit log: `reports/octa_demo_trades.csv`"
-                                )
-                                robust_send_telegram(token, u_chat, demo_msg)
-
-                            elif text.startswith("/help"):
-                                help_text = (
-                                    "📖 *COMMAND GUIDE:*\n"
-                                    "• `/trade` - Instant 6-pillar trade card (Entry, SL, TP, BE)\n"
-                                    "• `/demo`  - Live Octa demo forward-test performance & PnL\n"
-                                    "• `/audit` - Recent prediction vs actual accuracy log\n"
-                                    "• `/status`- Check current market regime & win rate\n"
-                                    "• `/start` - Activate 24/7 continuous notifications\n"
-                                    "• `/end`   - Stop / pause continuous notifications"
-                                )
-                                robust_send_telegram(token, u_chat, help_text)
-
-            except Exception as e:
-                logger.warning("Telegram polling hiccup (handled): %s", e)
+                except Exception as e:
+                    logger.warning("Telegram polling hiccup (handled): %s", e)
 
             # 2. Continuous 24/7 Background Scanner (Every 28 seconds = at least 2 notifications per minute)
             now = time.time()
@@ -1456,124 +2249,33 @@ def run_24_7_service():
                 last_scan_time = now
                 pulse_counter += 1
                 try:
-                    df = fetch_live_candles("XAUUSD", "M5", 250)
-                    if df is None or df.empty or len(df) < 30 or float(df["close"].iloc[-1]) < 3000.0:
-                        logger.warning("Live candle feed unavailable or invalid (< 3000). Skipping cycle safely.")
+                    df = fetch_live_candles("XAUUSD", "M5", 300)
+                    cycle_res = process_scanner_cycle(
+                        df=df,
+                        mgr=mgr,
+                        broker_inst=broker,
+                        shadow_broker_inst=shadow_broker,
+                        risk_gov=risk_governor,
+                        journal=signal_journal,
+                        token=token,
+                        subscribers=subscribers,
+                        send_notifications=True,
+                    )
+                    if cycle_res.get("status") == "INVALID_FEED":
                         time.sleep(2)
                         continue
 
-                    last_row = df.iloc[-1]
-                    # Canonical 5-minute bar time (floored to clean 5min boundary)
-                    candle_bar_time = pd.to_datetime(last_row["timestamp"]).floor("5min").strftime("%Y-%m-%d %H:%M:00")
-                    current_close = float(df.attrs.get("regular_market_price", last_row["close"]))
+                    setup = cycle_res.get("setup")
+                    should_alert = bool(cycle_res.get("should_alert"))
+                    is_actionable = bool(cycle_res.get("is_actionable"))
+                    pulse_broker = broker if getattr(broker, "is_mt5_live", False) else shadow_broker
 
-                    # 1. Evaluate Octa Broker Tick Events (Fills, BE, TP, SL)
-                    broker_events = broker.on_tick(
-                        float(last_row["high"]), float(last_row["low"]), current_close
-                    )
-                    for ev in broker_events:
-                        logger.info("Octa Broker Event: %s", ev)
-                        for cid in list(subscribers):
-                            robust_send_telegram(token, cid, f"⚡ *OCTA DEMO EXECUTION EVENT*\n━━━━━━━━━━━━━━━━━━━\n{ev}")
-                        if "CLOSED" in ev:
-                            signal_journal.log_trade_resolution(
-                                signal_id=ev.split()[1] if len(ev.split()) > 1 else "unknown",
-                                outcome="WIN" if "TAKE_PROFIT" in ev else ("BREAK_EVEN" if "BREAK_EVEN" in ev else "LOSS"),
-                                exit_price=current_close,
-                                net_pnl_usd=0.0,
-                                net_R=0.0,
-                            )
-
-                    # 2. Check Legacy Prediction Outcomes (TP, SL, Break-Even)
-                    update_note = mgr.update_from_candle(
-                        float(last_row["high"]), float(last_row["low"]), current_close
-                    )
-                    if update_note:
-                        logger.info("Master Learner Audit Event: %s", update_note)
-                        # Recorded silently in durable state and reports/live_predictions_audit.jsonl
-                        # Available to users on-demand via the /audit command to prevent chat spam
-
-                    if mgr.is_alerts_enabled():
-                        setup = analyze_with_6_master_upgrades(df, mgr)
-
-                        # Strictly trigger at most ONCE per closed 5-minute candle
-                        should_alert = candle_bar_time != mgr.state.get("last_alerted_candle")
-                        if should_alert:
-                            # 1. Always log decision to immutable Signal Journal for complete audit trail
-                            sig_id = signal_journal.log_signal_decision(
-                                strategy_name=setup.get("strategy", "H1_TREND_PULLBACK"),
-                                action=setup["action"],
-                                entry=setup["entry"],
-                                sl=setup["sl"],
-                                tp1=setup["tp1"],
-                                tp2=setup["tp2"],
-                                risk_pips=setup.get("risk_pips", 45.0),
-                                predicted_win_prob=setup.get("ml_win_prob", 0.45),
-                                expected_R=setup.get("ml_expected_R", 0.10),
-                                ml_decision=setup.get("ml_decision", "TAKE"),
-                                risk_approved=setup.get("risk_approved", True),
-                                risk_lot_size=setup.get("lot_size", 0.01),
-                                risk_usd=setup.get("risk_usd", 0.50),
-                                veto_reason=setup.get("risk_veto"),
-                                bar_timestamp=candle_bar_time,
-                            )
-
-                            # 2. Gating: Actionable execution if approved (Live MT5 OR Shadow Predictive Signal), otherwise forecast
-                            ps = setup.get("predictive_signal")
-                            is_live_actionable = setup.get("risk_approved") and setup.get("ml_decision") == "TAKE" and setup["action"] != "HOLD"
-                            is_shadow_actionable = bool(
-                                not is_live_actionable
-                                and ps
-                                and ps.get("action") in ("BUY", "SELL")
-                                and ps.get("risk_approved")
-                                and ps.get("ml_decision") == "TAKE"
-                            )
-                            is_actionable = is_live_actionable or is_shadow_actionable
-                            if is_actionable:
-                                exec_src = setup if is_live_actionable else ps
-                                card_title = "⚡ 24/7 MASTER AI SIGNAL" if is_live_actionable else "⚡ PREDICTIVE AI SIGNAL (SHADOW DEMO)"
-                                card = format_card(setup, card_title)
-                                for cid in list(subscribers):
-                                    robust_send_telegram(token, cid, card, reply_markup=get_institutional_keyboard())
-                                mgr.record_prediction(
-                                    action=exec_src["action"],
-                                    entry=exec_src["entry"],
-                                    sl=exec_src["sl"],
-                                    tp1=exec_src["tp1"],
-                                    tp2=exec_src["tp2"],
-                                    bar_time=candle_bar_time,
-                                    confidence=round(exec_src.get("ml_win_prob", 0.65) * 100, 1) if not is_live_actionable else setup["confidence"],
-                                    rsi=setup["rsi"],
-                                    be_trigger=exec_src.get("be_trigger"),
-                                )
-                                if len(broker.open_positions) == 0:
-                                    executed_pos = broker.execute_order(
-                                        side=exec_src["action"],
-                                        lots=exec_src.get("lot_size", 0.01),
-                                        current_price=exec_src["entry"],
-                                        sl=exec_src["sl"],
-                                        tp1=exec_src["tp1"],
-                                        tp2=exec_src["tp2"],
-                                        max_hold_hours=exec_src.get("max_hold_hours"),
-                                    )
-                                    if executed_pos:
-                                        logger.info("Octa Shadow Demo executed order %s (%s %.2f lots @ %.2f)", executed_pos.ticket, exec_src["action"], executed_pos.lots, executed_pos.open_price)
-                                logger.info("Dispatched %s (%s) [ID: %s] at %.2f (E[R]: +%.2fR)", card_title, exec_src["action"], sig_id, setup["price"], exec_src.get("ml_expected_R", 0.0))
-                            else:
-                                # Continuous Institutional Predictive Setup Forecast (Upcoming Liquidity Sweep Target)
-                                card = format_card(setup, "🔮 INSTITUTIONAL PREDICTIVE FORECAST")
-                                for cid in list(subscribers):
-                                    robust_send_telegram(token, cid, card, reply_markup=get_institutional_keyboard())
-                                logger.info("Dispatched forward-looking predictive forecast for %s to %d subscriber(s)", candle_bar_time, len(subscribers))
-
-                            mgr.state["last_alerted_candle"] = candle_bar_time
-                            mgr.save_state()
-
+                    if setup is not None:
                         # 3. Controlled Telemetry Heartbeat (Dispatched at most once per hour to prevent chat flooding)
                         pulse_interval = int(os.getenv("TELEMETRY_PULSE_INTERVAL_SEC", "3600"))
                         if not (should_alert and is_actionable) and (now - last_pulse_time >= pulse_interval):
                             last_pulse_time = now
-                            pulse_card = format_telemetry_pulse(setup, broker, mgr)
+                            pulse_card = format_telemetry_pulse(setup, pulse_broker, mgr)
                             for cid in list(subscribers):
                                 robust_send_telegram(token, cid, pulse_card, reply_markup=get_institutional_keyboard())
                             logger.info("Dispatched periodic telemetry pulse to %d subscriber(s) (Gold: $%.2f, Bias: %s)", len(subscribers), setup["price"], setup["action"])
@@ -1582,7 +2284,7 @@ def run_24_7_service():
                         now_utc = datetime.now(timezone.utc)
                         if now_utc.hour == 21 and last_eod_date != now_utc.strftime("%Y-%m-%d"):
                             last_eod_date = now_utc.strftime("%Y-%m-%d")
-                            eod_msg = format_eod_wrap(broker, mgr, news_filter)
+                            eod_msg = format_eod_wrap(pulse_broker, mgr, news_filter)
                             for cid in list(subscribers):
                                 robust_send_telegram(token, cid, eod_msg, reply_markup=get_institutional_keyboard())
                             logger.info("Broadcasted automated institutional EOD wrap for %s", last_eod_date)

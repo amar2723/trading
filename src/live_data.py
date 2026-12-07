@@ -233,9 +233,9 @@ def fetch_live_candles_web(symbol: str = "XAUUSD", timeframe: str = "M5", bars: 
     real-time OTC Spot XAUUSD (Swissquote BBO / Gold-API) so holiday halts or
     futures delays never stall live predictions.
     """
-    interval_map = {"M1": "1m", "M5": "5m", "M15": "15m", "H1": "1h"}
+    interval_map = {"M1": "1m", "M5": "5m", "M15": "15m", "H1": "1h", "1H": "1h"}
     interval = interval_map.get(timeframe.upper(), "5m")
-    range_param = "5d" if interval in ["5m", "15m", "1h"] else "1d"
+    range_param = "1mo" if interval == "1h" else ("5d" if interval in ["5m", "15m"] else "1d")
 
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval={interval}&range={range_param}"
     session = get_web_session()

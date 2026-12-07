@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO_TRADES_CSV = ROOT / "reports/octa_demo_trades.csv"
@@ -122,6 +122,12 @@ class BrokerPosition:
     execution_type: Literal["PAPER_SIMULATION", "BROKER_DEMO_MT5"] = "PAPER_SIMULATION"
     tp1_hit: bool = False
     max_hold_hours: float | None = None
+    initial_risk_dist: float = 0.0
+    initial_lots: float = 0.0
+    signal_id: str = ""
+    strategy_name: str = ""
+    open_candle_time: str = ""
+    be_candle_time: str = ""
 
 
 class OctaBrokerAdapter:
@@ -148,6 +154,9 @@ class OctaBrokerAdapter:
         self.is_mt5_live = False
         self.open_positions: dict[str, BrokerPosition] = {}
         self.closed_positions: list[BrokerPosition] = []
+        self.last_closed_positions: list[BrokerPosition] = []
+        self.last_partial_events: list[dict[str, Any]] = []
+        self._last_tick_candle_time: str = ""
         self.csv_file = Path(csv_file) if csv_file is not None else DEMO_TRADES_CSV
         if ledger_file is not None:
             self.ledger_file = Path(ledger_file)
@@ -168,6 +177,12 @@ class OctaBrokerAdapter:
         self._init_csv()
         self._init_open_positions()
         self._check_mt5_connection()
+
+    @staticmethod
+    def _normalize_candle_time(candle_time: Any) -> str:
+        if candle_time is None:
+            return ""
+        return str(candle_time).strip()
 
     def _init_ledger(self):
         """Initializes or replays the durable append-only transaction ledger with sequential verification."""
@@ -241,46 +256,133 @@ class OctaBrokerAdapter:
                 self.ledger_quarantine_reason = f"Ledger read exception: {e}"
                 logger.critical("LEDGER CORRUPTED AND QUARANTINED: %s", self.ledger_quarantine_reason)
 
+    _CLOSED_CSV_COLUMNS = [
+        "ticket", "open_time", "close_time", "symbol", "side", "lots",
+        "open_price", "close_price", "sl", "tp1", "tp2",
+        "pnl_usd", "pnl_pips", "pnl_R", "close_reason", "account_equity",
+        "execution_type", "signal_id", "strategy_name", "initial_lots", "initial_risk_dist",
+    ]
+
     def _init_csv(self):
         self.csv_file.parent.mkdir(parents=True, exist_ok=True)
         if not self.csv_file.exists():
             with open(self.csv_file, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
-                writer.writerow([
-                    "ticket", "open_time", "close_time", "symbol", "side", "lots",
-                    "open_price", "close_price", "sl", "tp1", "tp2",
-                    "pnl_usd", "pnl_pips", "pnl_R", "close_reason", "account_equity", "execution_type"
-                ])
+                writer.writerow(self._CLOSED_CSV_COLUMNS)
         else:
             try:
                 with open(self.csv_file, "r", encoding="utf-8") as f:
                     reader = csv.DictReader(f)
+                    fieldnames = list(reader.fieldnames or [])
+                    extra_cols = (
+                        self._CLOSED_CSV_COLUMNS[len(fieldnames):]
+                        if fieldnames and fieldnames == self._CLOSED_CSV_COLUMNS[:len(fieldnames)]
+                        else []
+                    )
+                    def _row_float(r: dict, key: str, default: float = 0.0) -> float:
+                        raw = r.get(key)
+                        return float(raw) if raw not in (None, "", "None") else default
+
                     for row in reader:
                         if not row.get("ticket"):
                             continue
+                        overflow = row.get(None)
+                        if overflow and extra_cols:
+                            for col_name, val in zip(extra_cols, overflow):
+                                if col_name not in row or row[col_name] in (None, ""):
+                                    row[col_name] = val
+
+                        lots_val = _row_float(row, "lots", 0.01)
+                        raw_il = row.get("initial_lots")
+                        raw_ird = row.get("initial_risk_dist")
                         pos = BrokerPosition(
                             ticket=row["ticket"],
-                            symbol=row.get("symbol", self.symbol),
-                            side=row.get("side", "BUY"),
-                            lots=float(row.get("lots", 0.01)),
-                            open_price=float(row.get("open_price", 0.0)),
-                            open_time=row.get("open_time", ""),
-                            sl=float(row.get("sl", 0.0)),
-                            tp1=float(row.get("tp1", 0.0)),
-                            tp2=float(row.get("tp2", 0.0)),
+                            symbol=row.get("symbol") or self.symbol,
+                            side=row.get("side") or "BUY",
+                            lots=lots_val,
+                            open_price=_row_float(row, "open_price", 0.0),
+                            open_time=row.get("open_time") or "",
+                            sl=_row_float(row, "sl", 0.0),
+                            tp1=_row_float(row, "tp1", 0.0),
+                            tp2=_row_float(row, "tp2", 0.0),
                             be_active=False,
                             status="CLOSED",
-                            close_price=float(row.get("close_price", 0.0)),
-                            close_time=row.get("close_time", ""),
-                            close_reason=row.get("close_reason", ""),
-                            pnl_usd=float(row.get("pnl_usd", 0.0)),
-                            pnl_pips=float(row.get("pnl_pips", 0.0)),
-                            pnl_R=float(row.get("pnl_R", 0.0)),
-                            execution_type=row.get("execution_type", "PAPER_SIMULATION"),
+                            close_price=_row_float(row, "close_price", 0.0),
+                            close_time=row.get("close_time") or "",
+                            close_reason=row.get("close_reason") or "",
+                            pnl_usd=_row_float(row, "pnl_usd", 0.0),
+                            pnl_pips=_row_float(row, "pnl_pips", 0.0),
+                            pnl_R=_row_float(row, "pnl_R", 0.0),
+                            execution_type=row.get("execution_type") or "PAPER_SIMULATION",
+                            initial_risk_dist=float(raw_ird) if raw_ird not in (None, "", "None") else 0.0,
+                            initial_lots=float(raw_il) if raw_il not in (None, "", "None") else lots_val,
+                            signal_id=str(row.get("signal_id") or ""),
+                            strategy_name=str(row.get("strategy_name") or ""),
                         )
                         self.closed_positions.append(pos)
             except Exception as e:
                 logger.warning("Could not restore closed positions from CSV: %s", e)
+
+    def _ensure_closed_csv_schema(self):
+        """Lazily upgrades legacy (< 21-column) closed trades CSV schema before appending new rows."""
+        self.csv_file.parent.mkdir(parents=True, exist_ok=True)
+        if not self.csv_file.exists():
+            with open(self.csv_file, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(self._CLOSED_CSV_COLUMNS)
+            return
+
+        with open(self.csv_file, "r", newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+
+        if not rows:
+            tmp_file = self.csv_file.with_suffix(".tmp")
+            with open(tmp_file, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(self._CLOSED_CSV_COLUMNS)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp_file, self.csv_file)
+            return
+
+        header = rows[0]
+        if len(header) >= len(self._CLOSED_CSV_COLUMNS) and all(col in header for col in self._CLOSED_CSV_COLUMNS):
+            return
+
+        is_prefix = header == self._CLOSED_CSV_COLUMNS[:len(header)]
+        extra_cols = self._CLOSED_CSV_COLUMNS[len(header):] if is_prefix else []
+
+        upgraded_rows: list[list[str]] = []
+        for raw_row in rows[1:]:
+            if not raw_row or not any(cell.strip() for cell in raw_row):
+                continue
+            row_map = {col: (raw_row[i] if i < len(raw_row) else "") for i, col in enumerate(header)}
+            if extra_cols and len(raw_row) > len(header):
+                for col_name, val in zip(extra_cols, raw_row[len(header):]):
+                    if not row_map.get(col_name):
+                        row_map[col_name] = val
+            if not row_map.get("execution_type"):
+                row_map["execution_type"] = "PAPER_SIMULATION"
+            row_map.setdefault("signal_id", "")
+            row_map.setdefault("strategy_name", "")
+            if not row_map.get("initial_lots"):
+                row_map["initial_lots"] = row_map.get("lots") or "0.01"
+            if not row_map.get("initial_risk_dist"):
+                row_map["initial_risk_dist"] = "0.0"
+            upgraded_rows.append([row_map.get(col, "") for col in self._CLOSED_CSV_COLUMNS])
+
+        tmp_file = self.csv_file.with_suffix(".tmp")
+        with open(tmp_file, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(self._CLOSED_CSV_COLUMNS)
+            writer.writerows(upgraded_rows)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp_file, self.csv_file)
 
     def _init_open_positions(self):
         """Initializes and restores open paper positions across process restarts."""
@@ -298,20 +400,39 @@ class OctaBrokerAdapter:
                     try:
                         raw_mhh = row.get("max_hold_hours", "")
                         mhh = float(raw_mhh) if raw_mhh not in (None, "", "None") else None
+                        lots_val = float(row.get("lots", 0.01))
+                        open_price_val = float(row.get("open_price", 0.0))
+                        sl_val = float(row.get("sl", 0.0))
+                        be_active_val = str(row.get("be_active", "False")).strip().lower() in ("true", "1")
+                        tp1_hit_val = str(row.get("tp1_hit", "False")).strip().lower() in ("true", "1")
+                        raw_ird = row.get("initial_risk_dist", "")
+                        if raw_ird not in (None, "", "None"):
+                            ird_val = float(raw_ird)
+                        else:
+                            ird_val = round(abs(open_price_val - sl_val), 4) if (not be_active_val and not tp1_hit_val and sl_val > 0) else 0.0
+                        raw_il = row.get("initial_lots", "")
+                        il_val = float(raw_il) if raw_il not in (None, "", "None") else round(lots_val, 2)
                         pos = BrokerPosition(
                             ticket=ticket,
                             symbol=row.get("symbol", self.symbol),
                             side=row.get("side", "BUY"),
-                            lots=float(row.get("lots", 0.01)),
-                            open_price=float(row.get("open_price", 0.0)),
+                            lots=lots_val,
+                            open_price=open_price_val,
                             open_time=row.get("open_time", ""),
-                            sl=float(row.get("sl", 0.0)),
+                            sl=sl_val,
                             tp1=float(row.get("tp1", 0.0)),
                             tp2=float(row.get("tp2", 0.0)),
-                            be_active=(str(row.get("be_active", "False")).strip().lower() in ("true", "1")),
+                            be_active=be_active_val,
                             status="OPEN",
-                            execution_type="PAPER_SIMULATION",
+                            execution_type=row.get("execution_type") or "PAPER_SIMULATION",
+                            tp1_hit=tp1_hit_val,
                             max_hold_hours=mhh,
+                            initial_risk_dist=ird_val,
+                            initial_lots=il_val,
+                            signal_id=str(row.get("signal_id") or ""),
+                            strategy_name=str(row.get("strategy_name") or ""),
+                            open_candle_time=str(row.get("open_candle_time") or ""),
+                            be_candle_time=str(row.get("be_candle_time") or ""),
                         )
                         if pos.open_price <= 0 or pos.lots <= 0:
                             raise ValueError(f"Invalid open position values: price={pos.open_price}, lots={pos.lots}")
@@ -337,14 +458,18 @@ class OctaBrokerAdapter:
                 writer = csv.writer(f)
                 writer.writerow([
                     "ticket", "symbol", "side", "lots", "open_price", "open_time",
-                    "sl", "tp1", "tp2", "be_active", "status", "execution_type", "max_hold_hours"
+                    "sl", "tp1", "tp2", "be_active", "status", "execution_type", "max_hold_hours",
+                    "tp1_hit", "initial_risk_dist", "initial_lots", "signal_id", "strategy_name",
+                    "open_candle_time", "be_candle_time",
                 ])
                 for pos in self.open_positions.values():
                     writer.writerow([
                         pos.ticket, pos.symbol, pos.side, f"{pos.lots:.2f}", f"{pos.open_price:.2f}",
                         pos.open_time, f"{pos.sl:.2f}", f"{pos.tp1:.2f}", f"{pos.tp2:.2f}",
-                        str(pos.be_active), pos.status, "PAPER_SIMULATION",
+                        str(pos.be_active), pos.status, pos.execution_type,
                         "" if pos.max_hold_hours is None else str(pos.max_hold_hours),
+                        str(pos.tp1_hit), f"{pos.initial_risk_dist:.4f}", f"{pos.initial_lots:.2f}",
+                        pos.signal_id, pos.strategy_name, pos.open_candle_time, pos.be_candle_time,
                     ])
                 f.flush()
                 try:
@@ -557,6 +682,9 @@ class OctaBrokerAdapter:
         tp1: float,
         tp2: float,
         max_hold_hours: float | None = None,
+        signal_id: str = "",
+        strategy_name: str = "",
+        candle_time: Any = None,
     ) -> BrokerPosition | None:
         """Executes a paper order with spread and slippage modeling. Rejects invalid volume or quarantined state."""
         with self._lock:
@@ -582,6 +710,9 @@ class OctaBrokerAdapter:
 
             ticket = f"OCTA_{int(time.time())}_{uuid.uuid4().hex[:5]}"
             now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            initial_risk_dist = round(abs(fill_price - sl), 4)
+            initial_lots = round(lots, 2)
+            open_candle_time = self._normalize_candle_time(candle_time)
 
             # Mandate: OctaBrokerAdapter is strictly PAPER_SIMULATION.
             # Simulated execution must NEVER be labeled as BROKER_DEMO_MT5.
@@ -589,7 +720,7 @@ class OctaBrokerAdapter:
                 ticket=ticket,
                 symbol=self.symbol,
                 side=side,
-                lots=round(lots, 2),
+                lots=initial_lots,
                 open_price=fill_price,
                 open_time=now_str,
                 sl=sl,
@@ -599,6 +730,12 @@ class OctaBrokerAdapter:
                 status="OPEN",
                 execution_type="PAPER_SIMULATION",
                 max_hold_hours=max_hold_hours,
+                initial_risk_dist=initial_risk_dist,
+                initial_lots=initial_lots,
+                signal_id=str(signal_id or ""),
+                strategy_name=str(strategy_name or ""),
+                open_candle_time=open_candle_time,
+                be_candle_time="",
             )
             self.open_positions[ticket] = pos
             self._save_open_positions()
@@ -626,12 +763,20 @@ class OctaBrokerAdapter:
         low: float,
         close: float,
         now_utc: datetime | None = None,
+        candle_time: Any = None,
     ) -> list[str]:
         """Evaluates open positions tick-by-tick against real High and Low."""
         with self._lock:
+            self.last_closed_positions = []
+            self.last_partial_events = []
+
             if self.is_ledger_corrupted or self.is_positions_corrupted:
                 logger.critical("on_tick BLOCKED: Adapter in quarantined state.")
                 return ["VETO: Adapter in quarantined state"]
+
+            ct_norm = self._normalize_candle_time(candle_time)
+            if ct_norm and ct_norm == self._last_tick_candle_time:
+                return []
 
             ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
             if ref_now.tzinfo is None:
@@ -642,13 +787,17 @@ class OctaBrokerAdapter:
             for ticket, pos in list(self.open_positions.items()):
                 if pos.status != "OPEN":
                     continue
+                if ct_norm and pos.open_candle_time and pos.open_candle_time == ct_norm:
+                    continue
+                if ct_norm and pos.be_candle_time and pos.be_candle_time == ct_norm:
+                    continue
 
                 entry = pos.open_price
                 side = pos.side
                 lots = pos.lots
                 tp1 = pos.tp1
                 sl = pos.sl
-                risk_dist = abs(entry - sl)
+                risk_dist = pos.initial_risk_dist if pos.initial_risk_dist > 0 else abs(entry - sl)
                 one_R = max(0.50, risk_dist * lots * self.contract_size)
                 be_dist = max(risk_dist * 0.75, 3.50)
 
@@ -679,7 +828,7 @@ class OctaBrokerAdapter:
                     if low <= eval_sl and high >= active_tp:
                         closed = True
                         close_price = eval_sl - 0.05  # exit slippage
-                        reason = "STOP_LOSS (Conservative)"
+                        reason = "BREAK_EVEN (Conservative)" if was_be_active else "STOP_LOSS (Conservative)"
                     elif low <= eval_sl:
                         closed = True
                         close_price = eval_sl - 0.05
@@ -693,6 +842,8 @@ class OctaBrokerAdapter:
                             pos.tp1_hit = True
                             pos.be_active = True
                             pos.sl = entry
+                            if ct_norm:
+                                pos.be_candle_time = ct_norm
                             open_positions_changed = True
                             new_eq_partial = round(self.equity + partial_pnl, 2)
                             self._record_ledger_pnl(
@@ -700,9 +851,19 @@ class OctaBrokerAdapter:
                                 "PARTIAL_TP1",
                                 partial_pnl,
                                 new_eq_partial,
-                                f"{pos.execution_type} BUY {close_lots}L {pos.ticket} (PARTIAL_TP1)",
+                                f"{pos.execution_type} {pos.side} {close_lots}L {pos.ticket} (PARTIAL_TP1)",
                             )
                             self.equity = new_eq_partial
+                            self.last_partial_events.append({
+                                "ticket": pos.ticket,
+                                "side": pos.side,
+                                "close_lots": close_lots,
+                                "remaining_lots": pos.lots,
+                                "partial_fill": partial_fill,
+                                "partial_pnl_usd": partial_pnl,
+                                "signal_id": pos.signal_id,
+                                "strategy_name": pos.strategy_name,
+                            })
                             events.append(f"💰 {pos.ticket} (BUY) TP1 50% Partial ({close_lots:.2f} lots @ {partial_fill:.2f}, +${partial_pnl:.2f}). Runner {pos.lots:.2f} lots trailing to TP2 ({pos.tp2:.2f})")
                         else:
                             closed = True
@@ -716,6 +877,8 @@ class OctaBrokerAdapter:
                         # Break-Even activated for SUBSEQUENT candles/ticks; cannot trigger exit on this same candle
                         pos.be_active = True
                         pos.sl = entry
+                        if ct_norm:
+                            pos.be_candle_time = ct_norm
                         open_positions_changed = True
                         events.append(f"🔒 {pos.ticket} (BUY) SL moved to Break-Even at {entry:.2f} (+${be_dist:.2f} gained)")
 
@@ -728,7 +891,7 @@ class OctaBrokerAdapter:
                     if high >= eval_sl and low <= active_tp:
                         closed = True
                         close_price = eval_sl + 0.05
-                        reason = "STOP_LOSS (Conservative)"
+                        reason = "BREAK_EVEN (Conservative)" if was_be_active else "STOP_LOSS (Conservative)"
                     elif high >= eval_sl:
                         closed = True
                         close_price = eval_sl + 0.05
@@ -742,6 +905,8 @@ class OctaBrokerAdapter:
                             pos.tp1_hit = True
                             pos.be_active = True
                             pos.sl = entry
+                            if ct_norm:
+                                pos.be_candle_time = ct_norm
                             open_positions_changed = True
                             new_eq_partial = round(self.equity + partial_pnl, 2)
                             self._record_ledger_pnl(
@@ -749,9 +914,19 @@ class OctaBrokerAdapter:
                                 "PARTIAL_TP1",
                                 partial_pnl,
                                 new_eq_partial,
-                                f"{pos.execution_type} BUY {close_lots}L {pos.ticket} (PARTIAL_TP1)",
+                                f"{pos.execution_type} {pos.side} {close_lots}L {pos.ticket} (PARTIAL_TP1)",
                             )
                             self.equity = new_eq_partial
+                            self.last_partial_events.append({
+                                "ticket": pos.ticket,
+                                "side": pos.side,
+                                "close_lots": close_lots,
+                                "remaining_lots": pos.lots,
+                                "partial_fill": partial_fill,
+                                "partial_pnl_usd": partial_pnl,
+                                "signal_id": pos.signal_id,
+                                "strategy_name": pos.strategy_name,
+                            })
                             events.append(f"💰 {pos.ticket} (SELL) TP1 50% Partial ({close_lots:.2f} lots @ {partial_fill:.2f}, +${partial_pnl:.2f}). Runner {pos.lots:.2f} lots trailing to TP2 ({pos.tp2:.2f})")
                         else:
                             closed = True
@@ -764,6 +939,8 @@ class OctaBrokerAdapter:
                     elif not pos.be_active and low <= entry - be_dist:
                         pos.be_active = True
                         pos.sl = entry
+                        if ct_norm:
+                            pos.be_candle_time = ct_norm
                         open_positions_changed = True
                         events.append(f"🔒 {pos.ticket} (SELL) SL moved to Break-Even at {entry:.2f} (+${be_dist:.2f} gained)")
 
@@ -800,24 +977,31 @@ class OctaBrokerAdapter:
 
                     self.equity = new_equity
 
-                    # Persist to closed CSV
+                    # Persist to closed CSV (upgrade legacy header lazily if needed)
+                    self._ensure_closed_csv_schema()
                     with open(self.csv_file, "a", newline="", encoding="utf-8") as f:
                         writer = csv.writer(f)
                         writer.writerow([
                             pos.ticket, pos.open_time, pos.close_time, pos.symbol, pos.side,
                             pos.lots, pos.open_price, pos.close_price, pos.sl, pos.tp1, pos.tp2,
-                            pos.pnl_usd, pos.pnl_pips, pos.pnl_R, pos.close_reason, self.equity, pos.execution_type
+                            pos.pnl_usd, pos.pnl_pips, pos.pnl_R, pos.close_reason, self.equity,
+                            pos.execution_type, pos.signal_id, pos.strategy_name,
+                            pos.initial_lots, pos.initial_risk_dist,
                         ])
 
                     del self.open_positions[ticket]
                     open_positions_changed = True
                     self.closed_positions.append(pos)
+                    self.last_closed_positions.append(pos)
                     events.append(
                         f"🏁 [{pos.execution_type}] {pos.ticket} CLOSED: {pos.side} @ {close_price:.2f} | Reason: {reason} | PnL: ${pnl_usd:+.2f} ({pnl_pips:+.1f} pips, {pnl_R:+.2f}R) | Equity: ${self.equity:.2f}"
                     )
 
             if open_positions_changed:
                 self._save_open_positions()
+
+            if ct_norm:
+                self._last_tick_candle_time = ct_norm
 
             return events
 

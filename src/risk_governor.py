@@ -124,7 +124,7 @@ class RiskGovernor:
     ) -> RiskApproval:
         # Check -2: Economic News Calendar Blackout Gate
         if self.news_filter is not None:
-            n_status = self.news_filter.get_news_status()
+            n_status = self.news_filter.get_news_status(current_dt=utc_dt)
             if getattr(n_status, "is_locked", False):
                 return RiskApproval(
                     approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
@@ -160,20 +160,22 @@ class RiskGovernor:
                 veto_reason=f"VETO: Asian session chop shield active (Hour {eff_hour:02d}:00 UTC). Empirical win rate < 20% in low-liquidity hours."
             )
 
-        # Check 0B: Bank Rollover, Weekend Gap Shield & Day-of-Week Risk Scaling
+        # Check 0B: Bank Rollover (DST-aware CME + 21:55-22:15 UTC), Weekend Gap Shield & Day-of-Week Risk Scaling
         dow_factor = 1.0
         if utc_dt is not None:
+            from src.session_windows import resolve_session_windows
+            sw = resolve_session_windows(utc_dt)
             wd = utc_dt.weekday()  # 4=Fri, 5=Sat, 6=Sun
             hr = utc_dt.hour
             mn = utc_dt.minute
-            is_rollover = (hr == 21 and mn >= 55) or (hr == 22 and mn <= 15)
+            is_rollover = sw["W_ROLL_CME"] or (hr == 21 and mn >= 55) or (hr == 22 and mn <= 15)
             is_friday_close = (wd == 4) and (hr > 20 or (hr == 20 and mn >= 30))
             if is_rollover:
                 return RiskApproval(
                     approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
-                    veto_reason=f"VETO: Daily bank rollover illiquidity window ({hr:02d}:{mn:02d} UTC). Spread spike protection active."
+                    veto_reason=f"VETO: Daily bank rollover/CME maintenance illiquidity window ({hr:02d}:{mn:02d} UTC). Spread spike protection active."
                 )
-            if is_friday_close or wd == 5 or wd == 6:
+            if is_friday_close or sw["W_WKND"]:
                 return RiskApproval(
                     approved=False, lot_size=0.0, risk_usd=0.0, risk_pct=0.0,
                     veto_reason=f"VETO: Weekend close/open gap shield ({utc_dt.strftime('%a %H:%M UTC')}). Capital preserved."

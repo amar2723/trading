@@ -160,8 +160,8 @@ class MLMetaFilter:
                 filter_reason=f"ABSTAIN: ML inference error ({e})."
             )
 
-        # Realistic Expected return with spread & slippage drag ($0.35 round-trip cost)
-        cost_drag_R = 0.35 / max(1.0, risk_usd)
+        # Realistic Expected return with spread & slippage drag ($0.52 round-trip cost: $0.42 spread + $0.10 slippage)
+        cost_drag_R = 0.52 / max(1.0, risk_usd)
         payoff_R = max(1.0, float(reward_to_risk))
         expected_R = round((win_prob * payoff_R) - ((1.0 - win_prob) * 1.0) - cost_drag_R, 3)
         confidence_pct = round(win_prob * 100, 1)

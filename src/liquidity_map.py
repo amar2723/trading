@@ -259,10 +259,13 @@ class LiquidityMap:
                     tier="TIER_1_INSTITUTIONAL",
                 ))
 
-        # 3. New York Midnight Open (05:00 UTC)
+        # 3. New York Midnight Open (DST-aware 00:00 America/New_York)
         df_today = df_work[df_work["date"] == current_date]
         if not df_today.empty:
-            nymo_candidates = df_today[df_today["ts_utc"].dt.hour == 5]
+            from src.session_windows import nymo_utc_for_date
+            last_ts_utc = df_today["ts_utc"].iloc[-1].to_pydatetime()
+            nymo_target_utc = nymo_utc_for_date(last_ts_utc)
+            nymo_candidates = df_work[df_work["ts_utc"] >= nymo_target_utc]
             if not nymo_candidates.empty:
                 nymo_price = float(nymo_candidates.iloc[0]["open"])
                 nymo_time = str(nymo_candidates.iloc[0]["ts_utc"])
@@ -277,7 +280,7 @@ class LiquidityMap:
                 price=nymo_price,
                 volume_weight=3000.0,
                 established_time=nymo_time,
-                evidence="New York Midnight Open (05:00 UTC / 00:00 EST) Institutional Anchor",
+                evidence="New York Midnight Open (00:00 America/New_York) Institutional Anchor",
                 tier="TIER_1_INSTITUTIONAL",
             ))
 
