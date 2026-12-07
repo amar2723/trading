@@ -233,9 +233,24 @@ def fetch_live_candles_web(symbol: str = "XAUUSD", timeframe: str = "M5", bars: 
     real-time OTC Spot XAUUSD (Swissquote BBO / Gold-API) so holiday halts or
     futures delays never stall live predictions.
     """
-    interval_map = {"M1": "1m", "M5": "5m", "M15": "15m", "H1": "1h", "1H": "1h"}
-    interval = interval_map.get(timeframe.upper(), "5m")
-    range_param = "1mo" if interval == "1h" else ("5d" if interval in ["5m", "15m"] else "1d")
+    tf_upper = timeframe.upper()
+    interval_map = {
+        "M1": "1m", "M5": "5m", "M15": "15m",
+        "H1": "1h", "1H": "1h",
+        "H4": "1h", "4H": "1h",
+        "D1": "1d", "1D": "1d",
+    }
+    interval = interval_map.get(tf_upper, "5m")
+    if tf_upper in ("D1", "1D"):
+        range_param = "1y"
+    elif tf_upper in ("H4", "4H"):
+        range_param = "3mo"
+    elif interval == "1h":
+        range_param = "1mo"
+    elif interval in ("5m", "15m"):
+        range_param = "5d"
+    else:
+        range_param = "1d"
 
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval={interval}&range={range_param}"
     session = get_web_session()
@@ -256,6 +271,17 @@ def fetch_live_candles_web(symbol: str = "XAUUSD", timeframe: str = "M5", bars: 
     }).dropna()
     df = df.rename(columns={"volume": "tick_volume"})
     df["volume"] = df["tick_volume"]
+
+    if tf_upper in ("H4", "4H") and not df.empty:
+        df_idx = df.set_index("timestamp")
+        df = df_idx.resample("4h").agg({
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+            "tick_volume": "sum",
+            "volume": "sum",
+        }).dropna(subset=["open", "high", "low", "close"]).reset_index()
 
     # Drop forming in-progress bars whose close time is strictly in the future
     now_utc = datetime.now(timezone.utc)

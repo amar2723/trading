@@ -53,6 +53,7 @@ from src.realtime.economic_calendar import NewsCalendarFilter, NewsStatus
 from src.realtime.live_news_feed import LiveNewsFeed, LiveNewsSnapshot
 from src.session_windows import classify_session_window
 from src.confirmation_pipeline import evaluate_8_gates, check_h1_cta_momentum
+from src.strategies.bos_retest_fsm import BOSRetestFSM, resample_h1_to_h4
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -293,6 +294,7 @@ class ProductionRuntimeManager:
 
 
 _H1_CACHE: dict = {"timestamp": 0.0, "df": None, "source": "", "spot": False}
+_D1_CACHE: dict = {"timestamp": 0.0, "df": None, "source": "", "spot": False}
 _LIQUIDITY_MAP_SINGLETON = LiquidityMap()
 
 
@@ -718,6 +720,41 @@ def analyze_with_6_master_upgrades(
         except Exception as vwap_err:
             logger.debug("M15 VWAP evaluation note: %s", vwap_err)
 
+    # Family 0 (3-Stage / 4-Layer D1 + H4 + H1 + M15 BOS -> Retest -> Confirmation Candle Engine)
+    df_h4 = resample_h1_to_h4(df_h1)
+    df_d1 = None
+    if (
+        _D1_CACHE["df"] is not None
+        and (now_mono - _D1_CACHE["timestamp"]) < 900.0
+        and _D1_CACHE["source"] == m5_source
+        and _D1_CACHE["spot"] == m5_is_broker_spot
+    ):
+        df_d1 = _D1_CACHE["df"]
+    elif os.environ.get("ENABLE_D1_FETCH", "1") == "1":
+        try:
+            cand_d1 = fetch_live_candles("XAUUSD", "D1", 120, require_broker_spot=m5_is_broker_spot)
+            if cand_d1 is not None and not cand_d1.empty and "timestamp" in cand_d1.columns and len(cand_d1) >= 10:
+                df_d1 = cand_d1
+                _D1_CACHE["df"] = df_d1
+                _D1_CACHE["timestamp"] = now_mono
+                _D1_CACHE["source"] = m5_source
+                _D1_CACHE["spot"] = m5_is_broker_spot
+        except Exception as d1_err:
+            logger.debug("D1 causal fetch note: %s", d1_err)
+
+    bos_fsm_status, sig_bos_retest, bos_fsm_reason = (
+        BOSRetestFSM.evaluate(
+            df_m15=df_m15_proc,
+            df_h1=df_h1,
+            df_h4=df_h4,
+            df_d1=df_d1,
+            liquidity_levels=watchlist.get("htf_levels"),
+            min_rr=float(os.environ.get("BOS_MIN_RR", "2.0")),
+        )
+        if df_m15_proc is not None
+        else ("REJECT", None, "M15_UNAVAILABLE")
+    )
+
     # JPMorgan Institutional Pillar 1 & 2: Macro Compass, Economic Calendar & Live Breaking Headlines
     now_utc_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
     if now_utc_dt.tzinfo is None:
@@ -733,14 +770,19 @@ def analyze_with_6_master_upgrades(
     except TypeError:
         live_news = live_news_feed.get_live_news()
 
-    # User Preference: SWEEP_ONLY_MODE (Set SWEEP_ONLY_MODE=1 to trade ONLY verified post-liquidity sweeps)
+    # User Preference: SWEEP_ONLY_MODE / ONLY_BOS_RETEST
     sweep_only_mode = os.environ.get("SWEEP_ONLY_MODE", "0") == "1"
+    only_bos_retest = os.environ.get("ONLY_BOS_RETEST", "0") == "1"
 
     # All-Weather Priority:
-    # 1. TrendFollowingStrategy (H1) -> 2. SessionBreakoutContinuationStrategy -> 3. VWAPReversionStrategy (M15) -> 4. LiquiditySweepReversalStrategy (H1-aligned)
+    # 0. BOSRetestFSM (D1+H4+H1+M15 BOS->Retest->Confirmation) -> 1. TrendFollowingStrategy (H1) -> 2. SessionBreakoutContinuationStrategy -> 3. VWAPReversionStrategy -> 4. LiquiditySweepReversalStrategy
     chosen_sig = None
-    if sweep_only_mode:
+    if only_bos_retest:
+        chosen_sig = sig_bos_retest
+    elif sweep_only_mode:
         chosen_sig = sig_sweep
+    elif sig_bos_retest is not None and sig_bos_retest.action != "HOLD":
+        chosen_sig = sig_bos_retest
     elif sig_h1_cta is not None and sig_h1_cta.action != "HOLD":
         chosen_sig = sig_h1_cta
     elif sig_breakout is not None and sig_breakout.action != "HOLD":
@@ -872,7 +914,7 @@ def analyze_with_6_master_upgrades(
     cta_mom_ok, cta_mom_detail = check_h1_cta_momentum(df_h1_proc) if active_strategy == "TREND_FOLLOWING_CTA" else (True, "")
     ml_eval_df = (
         df_m15_proc
-        if (active_strategy in ("SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK", "LIQUIDITY_SWEEP_REVERSAL") and df_m15_proc is not None and len(df_m15_proc) >= 20)
+        if (active_strategy in ("BOS_RETEST_CONFIRMATION", "SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK", "LIQUIDITY_SWEEP_REVERSAL") and df_m15_proc is not None and len(df_m15_proc) >= 20)
         else df_proc
     )
     if action != "HOLD" and active_strategy == "TREND_FOLLOWING_CTA" and allow_cta_bypass:
@@ -1028,7 +1070,7 @@ def analyze_with_6_master_upgrades(
         p_cta_mom_ok, _ = check_h1_cta_momentum(df_h1_proc) if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" else (True, "")
         p_ml_eval_df = (
             df_m15_proc
-            if (chosen_sig.strategy_name in ("SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK", "LIQUIDITY_SWEEP_REVERSAL") and df_m15_proc is not None and len(df_m15_proc) >= 20)
+            if (chosen_sig.strategy_name in ("BOS_RETEST_CONFIRMATION", "SESSION_BREAKOUT_CONTINUATION", "VWAP_EMA_PULLBACK", "LIQUIDITY_SWEEP_REVERSAL") and df_m15_proc is not None and len(df_m15_proc) >= 20)
             else df_proc
         )
         if chosen_sig.strategy_name == "TREND_FOLLOWING_CTA" and allow_cta_bypass:
@@ -1204,6 +1246,8 @@ def analyze_with_6_master_upgrades(
         "htf_levels": watchlist.get("htf_levels", {}),
         "max_hold_hours": max_hold_hours,
         "bar_time": chosen_sig.bar_time if chosen_sig else str(last_ts),
+        "bos_fsm_status": bos_fsm_status,
+        "bos_fsm_reason": bos_fsm_reason,
         "confirmed": live_gates["confirmed"],
         "failed_gate": live_gates["failed_gate"],
         "veto_reason_code": live_gates["veto_reason_code"],
