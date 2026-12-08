@@ -40,6 +40,8 @@ TIMEFRAMES = (
         "M5": mt5.TIMEFRAME_M5 if mt5 else None,
         "M15": mt5.TIMEFRAME_M15 if mt5 else None,
         "H1": mt5.TIMEFRAME_H1 if mt5 else None,
+        "H4": mt5.TIMEFRAME_H4 if mt5 else None,
+        "D1": mt5.TIMEFRAME_D1 if mt5 else None,
     }
     if mt5 is not None
     else {}
@@ -378,20 +380,26 @@ def fetch_live_candles(
     if mt5 is not None and os.environ.get("USE_MT5", "0") == "1" and is_terminal_process_active():
         try:
             if mt5.initialize(timeout=3000):
-                tf = TIMEFRAMES.get(timeframe.upper(), mt5.TIMEFRAME_M5)
-                if mt5.symbol_select(symbol, True):
+                tf = TIMEFRAMES.get(timeframe.upper())
+                if tf is None:
+                    logger.error("Unsupported MT5 timeframe %s; refusing fallback to M5.", timeframe)
+                    mt5.shutdown()
+                    return pd.DataFrame()
+                from src.mt5_gateway import (
+                    compute_server_utc_offset,
+                    discover_xauusd_symbol,
+                    get_mt5_account_and_symbol_spec,
+                )
+                mt5_symbol = discover_xauusd_symbol(mt5, symbol)
+                if mt5.symbol_select(mt5_symbol, True):
                     # Query pos=1 to guarantee querying only fully closed historical bars
                     # (pos=0 represents the actively forming in-progress bar)
-                    rates = mt5.copy_rates_from_pos(symbol, tf, 1, bars)
+                    rates = mt5.copy_rates_from_pos(mt5_symbol, tf, 1, bars)
                     if rates is not None and len(rates) > 0:
                         df = pd.DataFrame(rates)
                         now_ts = time.time()
                         # Use broker tick time to determine server timezone offset (e.g. EET / UTC+2)
-                        tick = mt5.symbol_info_tick(symbol)
-                        if tick is not None and getattr(tick, "time", 0) > 0:
-                            server_offset_sec = round((tick.time - now_ts) / 3600.0) * 3600
-                        else:
-                            server_offset_sec = 0
+                        server_offset_sec = compute_server_utc_offset(mt5, mt5_symbol, now_ts)
                         df["timestamp"] = pd.to_datetime(df["time"] - server_offset_sec, unit="s", utc=True).dt.tz_localize(None)
                         df = df.rename(columns={"tick_volume": "volume"})
                         df["tick_volume"] = df["volume"]
@@ -399,10 +407,21 @@ def fetch_live_candles(
                         df["is_broker_spot"] = True
                         df["is_futures_proxy"] = False
 
+                        spec = get_mt5_account_and_symbol_spec(mt5, mt5_symbol)
+                        if spec is not None:
+                            df.attrs["mt5_symbol"] = spec.symbol
+                            df.attrs["account_currency"] = spec.account_currency
+                            df.attrs["account_equity"] = spec.account_equity
+                            df.attrs["contract_size"] = spec.trade_contract_size
+                            df.attrs["volume_min"] = spec.volume_min
+                            df.attrs["volume_step"] = spec.volume_step
+                            df.attrs["digits"] = spec.digits
+                            df.attrs["point"] = spec.point
+
                         # Validate closed bars
                         valid, reason = validate_candle_dataframe(df, timeframe, max_age_minutes)
                         if valid:
-                            logger.info("Fetched %d validated spot candles from MT5 broker (%s)", len(df), symbol)
+                            logger.info("Fetched %d validated spot candles from MT5 broker (%s)", len(df), mt5_symbol)
                             return df[["timestamp", "open", "high", "low", "close", "volume", "tick_volume", "data_source", "is_broker_spot", "is_futures_proxy"]].reset_index(drop=True)
                         else:
                             logger.error("MT5 candle validation failed: %s. Rejecting invalid data.", reason)
@@ -412,8 +431,9 @@ def fetch_live_candles(
         except Exception as exc:
             logger.warning("MT5 spot feed attempt failed: %s. Falling back to web proxy.", exc)
 
-    if require_broker_spot:
-        logger.error("require_broker_spot=True but MT5 broker spot feed is unavailable. Refusing proxy data.")
+    broker_only = require_broker_spot or (os.environ.get("BROKER_ONLY_SIGNALS", "0") == "1")
+    if broker_only:
+        logger.error("Broker-only mode active but MT5 broker spot feed is unavailable. Refusing proxy data.")
         return pd.DataFrame()
 
     # 2. Live Web Market Feed (COMEX GC=F Futures Proxy)
@@ -433,7 +453,7 @@ def fetch_live_candles(
     return pd.DataFrame()
 
 
-def fetch_live_tick(symbol: str = "XAUUSD") -> SpreadQuote:
+def fetch_live_tick(symbol: str = "XAUUSD", require_broker_spot: bool = False) -> SpreadQuote:
     """
     Fetch current live price and spread quote with strict provenance tagging.
     Returns SpreadQuote with is_broker_confirmed=True only if obtained from connected broker.
@@ -441,7 +461,10 @@ def fetch_live_tick(symbol: str = "XAUUSD") -> SpreadQuote:
     if mt5 is not None and os.environ.get("USE_MT5", "0") == "1":
         try:
             if mt5.initialize(timeout=5000):
-                tick = mt5.symbol_info_tick(symbol)
+                from src.mt5_gateway import discover_xauusd_symbol
+                mt5_symbol = discover_xauusd_symbol(mt5, symbol)
+                mt5.symbol_select(mt5_symbol, True)
+                tick = mt5.symbol_info_tick(mt5_symbol)
                 if tick is not None and tick.ask > tick.bid > 0:
                     return SpreadQuote.from_bid_ask(
                         bid=tick.bid,
@@ -452,6 +475,11 @@ def fetch_live_tick(symbol: str = "XAUUSD") -> SpreadQuote:
                     )
         except Exception as e:
             logger.warning("Live tick MT5 error: %s", e)
+
+    if require_broker_spot or os.environ.get("BROKER_ONLY_SIGNALS", "0") == "1":
+        raise RuntimeError(
+            "BROKER_ONLY_SIGNALS: Octa MT5 broker tick is unavailable. Refusing web/synthetic fallback."
+        )
 
     spot = fetch_live_spot_quote(symbol)
     if spot is not None:
@@ -476,10 +504,4 @@ def fetch_live_tick(symbol: str = "XAUUSD") -> SpreadQuote:
             quote_source="SYNTHETIC_PROXY",
         )
 
-    return SpreadQuote.from_bid_ask(
-        bid=2600.0,
-        ask=2600.42,
-        time_str=datetime.now(timezone.utc).isoformat(),
-        is_broker_confirmed=False,
-        quote_source="EMERGENCY_STUB",
-    )
+    raise RuntimeError("No live quote is available. Refusing to return a synthetic price.")

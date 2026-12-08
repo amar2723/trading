@@ -54,6 +54,20 @@ from src.realtime.live_news_feed import LiveNewsFeed, LiveNewsSnapshot
 from src.session_windows import classify_session_window
 from src.confirmation_pipeline import evaluate_8_gates, check_h1_cta_momentum, compute_gate5_min_exp_R
 from src.strategies.bos_retest_fsm import BOSRetestFSM, resample_h1_to_h4
+from src.strategies.blueprint_strategies import BLUEPRINT_STRATEGIES
+from src.shadow_store import ShadowStore
+
+_SHADOW_STORE: ShadowStore | None = None
+
+
+def _get_shadow_store() -> ShadowStore | None:
+    global _SHADOW_STORE
+    if _SHADOW_STORE is None and os.environ.get("ENABLE_SHADOW_STORE", "1") == "1":
+        try:
+            _SHADOW_STORE = ShadowStore()
+        except Exception:
+            _SHADOW_STORE = None
+    return _SHADOW_STORE
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -813,6 +827,16 @@ def analyze_with_6_master_upgrades(
         chosen_sig = sig_donchian
     elif sig_squeeze.action != "HOLD":
         chosen_sig = sig_squeeze
+    elif os.environ.get("ENABLE_BLUEPRINT_STRATEGIES", "1") == "1":
+        bp_df = df_m15_proc if (df_m15_proc is not None and len(df_m15_proc) >= 40) else df_proc
+        for bp_cls in BLUEPRINT_STRATEGIES:
+            try:
+                bp_sig = bp_cls.evaluate(bp_df, df_h1)
+                if bp_sig.action != "HOLD":
+                    chosen_sig = bp_sig
+                    break
+            except Exception as bp_err:
+                logger.debug("Blueprint strategy %s note: %s", getattr(bp_cls, "name", bp_cls), bp_err)
 
     # Strict Broker Spot Provenance Verification
     # Untagged or non-broker feeds strictly default to is_broker_spot=False
@@ -982,10 +1006,13 @@ def analyze_with_6_master_upgrades(
 
     # Phase 2 Risk Governor Review (with Trap-Hour Gate, Rollover/Weekend Shield, Vol-Targeting, & Live Spread)
     quote = active_broker.get_symbol_quote(current_price)
+    resolved_mt5_symbol = str(df.attrs.get("mt5_symbol", "XAUUSD"))
     risk_approval = active_risk_gov.review_trade(
         equity=active_broker.equity,
         risk_pips=risk_dist * 10.0,
         stop_dist_usd=risk_dist,
+        entry_price=entry if action in ("BUY", "SELL") else None,
+        sl_price=sl if action in ("BUY", "SELL") else None,
         spread_price_usd=quote.spread_price_usd,
         current_spread_pips=quote.spread_pips,
         open_positions_count=len(active_broker.open_positions),
@@ -998,6 +1025,8 @@ def analyze_with_6_master_upgrades(
         utc_dt=now_utc_dt,
         atr_benchmark=eff_atr_benchmark,
         strategy_risk_scale=edge_throttle,
+        symbol=resolved_mt5_symbol,
+        action=action,
     )
 
     # Evaluate Live 8-Gate Confirmation Pipeline
@@ -1123,6 +1152,8 @@ def analyze_with_6_master_upgrades(
             equity=shadow_eq,
             risk_pips=chosen_sig.risk_pips,
             stop_dist_usd=p_risk_dist,
+            entry_price=chosen_sig.entry,
+            sl_price=chosen_sig.sl,
             spread_price_usd=p_quote.spread_price_usd,
             current_spread_pips=p_quote.spread_pips,
             open_positions_count=len(active_shadow_broker.open_positions),
@@ -1135,6 +1166,8 @@ def analyze_with_6_master_upgrades(
             utc_dt=now_utc_dt,
             atr_benchmark=p_eff_atr_bench,
             strategy_risk_scale=p_edge_throttle,
+            symbol=resolved_mt5_symbol,
+            action=chosen_sig.action,
         )
         p_within_cap, p_cap_reason = _is_order_within_broker_capital(
             target_broker=active_shadow_broker,
@@ -1211,6 +1244,34 @@ def analyze_with_6_master_upgrades(
             "session_window": p_gates["session_window"],
             "gate_trace": p_gates["gate_trace"],
         }
+
+    store = _get_shadow_store()
+    if store is not None:
+        try:
+            store.record_bars(df.tail(20), resolved_mt5_symbol, "M5")
+            if df_h1 is not None and not df_h1.empty:
+                store.record_bars(df_h1.tail(10), resolved_mt5_symbol, "H1")
+            if predictive_signal is not None:
+                store.record_decision(
+                    bar_time_utc=str(predictive_signal.get("bar_time", last_ts)),
+                    symbol=resolved_mt5_symbol,
+                    timeframe="M5",
+                    strategy_name=str(predictive_signal.get("strategy", active_strategy)),
+                    action=str(predictive_signal.get("action", action)),
+                    entry=float(predictive_signal.get("entry", entry)),
+                    sl=float(predictive_signal.get("sl", sl)),
+                    tp1=float(predictive_signal.get("tp1", tp1)),
+                    tp2=float(predictive_signal.get("tp2", tp2)),
+                    spread_usd=float(eff_spread_usd),
+                    risk_usd=float(predictive_signal.get("risk_usd", 0.0)),
+                    lot_size=float(predictive_signal.get("lot_size", 0.0)),
+                    confirmed=bool(predictive_signal.get("confirmed", False)),
+                    veto_code=predictive_signal.get("veto_reason_code"),
+                    gate_trace=predictive_signal.get("gate_trace"),
+                    data_source=data_source,
+                )
+        except Exception as store_err:
+            logger.debug("ShadowStore logging note: %s", store_err)
 
     return {
         "price": current_price,

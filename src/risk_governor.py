@@ -121,6 +121,8 @@ class RiskGovernor:
         utc_dt: Any | None = None,
         atr_benchmark: float | None = None,
         strategy_risk_scale: float = 1.0,
+        symbol: str = "XAUUSD",
+        action: str = "BUY",
     ) -> RiskApproval:
         # Check -2: Economic News Calendar Blackout Gate
         if self.news_filter is not None:
@@ -255,9 +257,15 @@ class RiskGovernor:
         # Optional MT5 broker verification when connected
         if mt5 is not None:
             try:
-                calc_pnl = mt5.order_calc_profit(0, "XAUUSD", 1.0, 2600.0, 2600.0 - dist_usd)
-                if calc_pnl is not None and calc_pnl < 0:
-                    broker_loss = abs(calc_pnl)
+                from src.mt5_gateway import calc_mt5_loss_per_lot_usd
+                eff_entry = float(entry_price) if (entry_price is not None and entry_price > 0) else 2600.0
+                eff_sl = (
+                    float(sl_price)
+                    if (sl_price is not None and sl_price > 0)
+                    else (eff_entry - dist_usd if str(action).upper() == "BUY" else eff_entry + dist_usd)
+                )
+                broker_loss = calc_mt5_loss_per_lot_usd(mt5, symbol, action, eff_entry, eff_sl)
+                if broker_loss is not None and broker_loss > 0:
                     loss_per_lot_usd = broker_loss + (self.contract_size * friction_usd_per_oz)
             except Exception:
                 pass
