@@ -59,7 +59,7 @@ class RiskGovernor:
     def __init__(
         self,
         max_risk_pct: float = 1.0,         # Maximum 1.0% risk per trade
-        max_spread_pips: float = 35.0,     # Veto if spread exceeds 3.5 points ($0.35/oz)
+        max_spread_pips: float = 35.0,     # Veto if spread exceeds 35.0 pips ($3.50/oz at $0.10/pip)
         max_open_positions: int = 1,       # Strictly 1 active trade at a time
         max_daily_losses_R: float = 2.0,   # Hard circuit breaker at 2R loss
         contract_size: float = 100.0,      # 100 oz per 1.00 lot for XAUUSD

@@ -3,7 +3,7 @@
 **Target System:** `scripts/autonomous_live_trader.py` and integrated modules  
 **Document Type:** Architecture, Timing, & Deterministic Confirmation Specification (Blueprint Only — Zero Source Edits Applied)  
 **Canonical Environment:** `.venv\Scripts\python.exe` (Windows)  
-**Target Broker Profile:** OctaTrader `XAUUSD` (Account Profile `125726194`, 100 oz/lot, `$0.01` point, `$0.10` pip, `$0.42` typical spread, daily break `03:30–04:30 UTC`)  
+**Target Broker Profile:** OctaTrader `XAUUSD` (Account Profile `[REDACTED]`, 100 oz/lot, `$0.01` point, `$0.10` pip, `$0.42` typical spread, daily break `03:30–04:30 UTC`)  
 **Status:** Ready for Review & Phased Implementation Approval  
 
 ---

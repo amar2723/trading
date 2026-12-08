@@ -2,7 +2,7 @@
 
 **Audit Timestamp**: 2026-11-18 07:05 UTC  
 **Environment**: OctaTrader Live Web Terminal (`https://my.octabroker.com/webterminal/`)  
-**Account**: Real Account `125726194` (Inspection mode: strictly read-only, 0 trades placed)
+**Account**: Real Account `[REDACTED]` (Inspection mode: strictly read-only, 0 trades placed)
 
 ---
 

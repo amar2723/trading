@@ -742,13 +742,29 @@ def analyze_with_6_master_upgrades(
         except Exception as d1_err:
             logger.debug("D1 causal fetch note: %s", d1_err)
 
+    bos_liq_levels = dict(watchlist.get("htf_levels") or {})
+    fv_targets = watchlist.get("fair_value_targets") or {}
+    for k_fv in ("vah", "val", "poc"):
+        if fv_targets.get(k_fv) is not None:
+            bos_liq_levels[k_fv] = fv_targets[k_fv]
+    for pool in (watchlist.get("all_bsl_pools") or []) + (watchlist.get("all_ssl_pools") or []):
+        lid = str(pool.get("level_id", ""))
+        if lid.startswith("ASIA_HIGH_"):
+            bos_liq_levels["asia_high"] = pool.get("price")
+        elif lid.startswith("ASIA_LOW_"):
+            bos_liq_levels["asia_low"] = pool.get("price")
+        elif lid.startswith("LON_HIGH_"):
+            bos_liq_levels["lon_high"] = pool.get("price")
+        elif lid.startswith("LON_LOW_"):
+            bos_liq_levels["lon_low"] = pool.get("price")
+
     bos_fsm_status, sig_bos_retest, bos_fsm_reason = (
         BOSRetestFSM.evaluate(
             df_m15=df_m15_proc,
             df_h1=df_h1,
             df_h4=df_h4,
             df_d1=df_d1,
-            liquidity_levels=watchlist.get("htf_levels"),
+            liquidity_levels=bos_liq_levels,
             min_rr=float(os.environ.get("BOS_MIN_RR", "2.0")),
         )
         if df_m15_proc is not None
@@ -1432,9 +1448,9 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
                 f"• ⚡ *Predicted Signal*: {pred_icon} *{pred_action}*\n"
                 f"• 📍 *Predicted Entry Zone*: `{pred_trigger}`\n"
                 f"• 🛑 *Predicted Stop Loss (SL)*: `${pred_sl:.2f}` (Beyond sweep wick reach)\n"
-                f"• 🏁 *Predicted Take Profit 1 (TP1)*: `${pred_tp1:.2f}` (Session VWAP Fair Value)\n"
+                f"• 🏁 *Predicted Take Profit 1 (TP1)*: `${pred_tp1:.2f}` (Anchored/Rolling VWAP)\n"
                 f"• 🚀 *Predicted Take Profit 2 (TP2)*: `${pred_tp2:.2f}` (Opposite Liquidity Pool Runner)\n"
-                f"• ⏳ *Estimated Sweep Arrival*: `{pred_eta}`\n"
+                f"• 📏 *Distance-to-ATR Scenario*: `{pred_eta}`\n"
                 f"• 🛡️ *Gate Status*: `{readiness_lbl}`\n\n"
             )
 
@@ -1489,7 +1505,7 @@ def format_card(setup: dict, title_prefix: str = "24/7 MASTER AI SIGNAL") -> str
         f"━━━━━━━━━━━━━━━━━━━\n"
         f"📊 *INSTITUTIONAL ANALYSIS*:\n"
         f"{setup['why']}\n"
-        f"• *Signed Volume Proxy*: 🟢 {setup['buyer_pct']}% Buyers vs 🔴 {setup['seller_pct']}% Sellers\n"
+        f"• *Directional Tick-Volume Proxy*: 🟢 {setup['buyer_pct']}% Up-Tick vs 🔴 {setup['seller_pct']}% Down-Tick\n"
         f"• *Gate Status*: `{gate_status_lbl}`\n"
         f"• *Model*: Dual XGBoost + LightGBM (Isotonic Calibrated, $0.52 Cost Drag)\n"
         f"• *Execution*: `{setup.get('data_source', 'UNKNOWN')}`\n"

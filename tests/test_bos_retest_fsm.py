@@ -122,3 +122,17 @@ def test_bos_retest_confirmation_confirmed_and_wait_and_wick():
     assert status_blk == "REJECT"
     assert sig_blk is None
     assert "TARGET_CLEARANCE_BLOCKED" in reason_blk
+
+    # 5. Intraday VAH obstacle < 1.5R away -> REJECT
+    status_vah, _, reason_vah = BOSRetestFSM.evaluate(
+        df_conf, df_h1, df_h4=df_h4, df_d1=df_d1, liquidity_levels={"vah": 3723.0}
+    )
+    assert status_vah == "REJECT"
+    assert "TARGET_CLEARANCE_BLOCKED" in reason_vah
+
+    # 6. Deep retest penetration (> 0.50 * ATR below broken level) -> NOT confirmed
+    df_deep = df_conf.copy()
+    df_deep.loc[31, "low"] = 3700.0  # > 0.50*ATR below 3710.0
+    status_deep, sig_deep, _ = BOSRetestFSM.evaluate(df_deep, df_h1, df_h4=df_h4, df_d1=df_d1)
+    assert status_deep != "CONFIRMED"
+    assert sig_deep is None

@@ -164,16 +164,16 @@ class BOSRetestFSM:
             if not bos_ok:
                 continue
 
-            # Step B: Retest within 1-4 M15 bars after breakout
+            # Step B: Retest within 1-4 M15 bars after breakout (with max 0.50*ATR penetration limit)
             retest_idx: Optional[int] = None
             max_r = min(b_idx + 4, n - 1)
             for r_idx in range(b_idx + 1, max_r + 1):
                 if direction == "BUY":
-                    if lows[r_idx] <= level + (0.05 * b_atr) and closes[r_idx] > level:
+                    if (level - 0.50 * b_atr) <= lows[r_idx] <= (level + 0.05 * b_atr) and closes[r_idx] > level:
                         retest_idx = r_idx
                         break
                 else:
-                    if highs[r_idx] >= level - (0.05 * b_atr) and closes[r_idx] < level:
+                    if (level - 0.05 * b_atr) <= highs[r_idx] <= (level + 0.50 * b_atr) and closes[r_idx] < level:
                         retest_idx = r_idx
                         break
 
@@ -199,14 +199,25 @@ class BOSRetestFSM:
             if invalidated:
                 continue
 
-            # Step C: Confirmation candle on latest closed bar (n - 1)
+            # Step C: Confirmation candle on latest closed bar (n - 1) with directional body & strong close
+            conf_open = float(opens[-1])
+            conf_high = float(highs[-1])
+            conf_low = float(lows[-1])
             conf_close = float(closes[-1])
+            conf_range = max(conf_high - conf_low, 1e-6)
+            conf_body = abs(conf_close - conf_open)
             if direction == "BUY":
                 req_close = retest_high + (0.05 * atr_m15)
-                if conf_close <= req_close:
+                strong_conf = (
+                    conf_close > req_close
+                    and conf_close > conf_open
+                    and conf_body >= (0.30 * atr_m15)
+                    and (conf_high - conf_close) <= (0.35 * conf_range)
+                )
+                if not strong_conf:
                     if (n - 1 - retest_idx) <= 2:
                         saw_wait = True
-                        wait_reason = f"WAIT_CONFIRMATION_CLOSE ({conf_close:.2f} <= {req_close:.2f})"
+                        wait_reason = f"WAIT_CONFIRMATION_CLOSE ({conf_close:.2f} vs {req_close:.2f})"
                     continue
                 entry = round(conf_close, 2)
                 sl = round(retest_low - (0.20 * atr_m15), 2)
@@ -218,10 +229,16 @@ class BOSRetestFSM:
                 be_trig = round(entry + max(risk_dist * 0.75, 3.50), 2)
             else:
                 req_close = retest_low - (0.05 * atr_m15)
-                if conf_close >= req_close:
+                strong_conf = (
+                    conf_close < req_close
+                    and conf_close < conf_open
+                    and conf_body >= (0.30 * atr_m15)
+                    and (conf_close - conf_low) <= (0.35 * conf_range)
+                )
+                if not strong_conf:
                     if (n - 1 - retest_idx) <= 2:
                         saw_wait = True
-                        wait_reason = f"WAIT_CONFIRMATION_CLOSE ({conf_close:.2f} >= {req_close:.2f})"
+                        wait_reason = f"WAIT_CONFIRMATION_CLOSE ({conf_close:.2f} vs {req_close:.2f})"
                     continue
                 entry = round(conf_close, 2)
                 sl = round(retest_high + (0.20 * atr_m15), 2)
@@ -232,18 +249,32 @@ class BOSRetestFSM:
                 tp2 = round(entry - ((min_rr + 1.0) * risk_dist), 2)
                 be_trig = round(entry - max(risk_dist * 0.75, 3.50), 2)
 
-            # Step D: Target Clearance Check against HTF PDH/PDL/PWH/PWL
+            # Step D: Target Clearance Check against HTF & Intraday Liquidity Obstacles
             if liquidity_levels:
                 blockers = (
-                    [liquidity_levels.get("pdh"), liquidity_levels.get("pwh")]
+                    [
+                        liquidity_levels.get("pdh"),
+                        liquidity_levels.get("pwh"),
+                        liquidity_levels.get("vah"),
+                        liquidity_levels.get("asia_high"),
+                        liquidity_levels.get("lon_high"),
+                        liquidity_levels.get("poc"),
+                    ]
                     if direction == "BUY"
-                    else [liquidity_levels.get("pdl"), liquidity_levels.get("pwl")]
+                    else [
+                        liquidity_levels.get("pdl"),
+                        liquidity_levels.get("pwl"),
+                        liquidity_levels.get("val"),
+                        liquidity_levels.get("asia_low"),
+                        liquidity_levels.get("lon_low"),
+                        liquidity_levels.get("poc"),
+                    ]
                 )
                 for blk in blockers:
                     if blk is not None:
                         dist_to_blk = (float(blk) - entry) if direction == "BUY" else (entry - float(blk))
                         if 0.0 < dist_to_blk < (1.5 * risk_dist):
-                            return "REJECT", None, f"TARGET_CLEARANCE_BLOCKED (HTF level {float(blk):.2f} < 1.5R)"
+                            return "REJECT", None, f"TARGET_CLEARANCE_BLOCKED (Liquidity obstacle {float(blk):.2f} < 1.5R)"
 
             sig = CandidateSignal(
                 strategy_name="BOS_RETEST_CONFIRMATION",

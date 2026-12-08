@@ -194,11 +194,17 @@ class NewsCalendarFilter:
                 active_code = "NEWS_BLACKOUT_TIER1A_FOMC"
                 lockout_reason = "HEURISTIC NEWS WINDOW (ET): 02:00 PM ET FOMC Rate Decision Window."
 
+        ref_fetch = self.last_successful_fetch or self.last_fetch_time
         calendar_stale = (
-            self.last_successful_fetch is not None
-            and (now - self.last_successful_fetch).total_seconds() > 3600
-            and not self.cached_events
+            ref_fetch is None
+            or (now - ref_fetch).total_seconds() > 3600
         )
+        if calendar_stale and not is_locked:
+            is_locked = True
+            active_event = "Economic calendar unavailable or stale"
+            active_tier = "TIER_1A"
+            active_code = "NEWS_BLACKOUT_STALE_CALENDAR"
+            lockout_reason = "NEWS BLACKOUT: Calendar has no successful fetch within the last hour."
 
         if is_locked:
             summary = f"🔴 *News Blackout*: `ACTIVE` ({active_event} | {lockout_reason})"

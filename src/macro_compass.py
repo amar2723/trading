@@ -73,7 +73,8 @@ class MacroCompass:
         dxy_chg = 0.0
         us10y_val = 4.40
         us10y_bps = 0.0
-        is_live = False
+        dxy_live = False
+        us10y_live = False
 
         # 1. Fetch DXY (US Dollar Index)
         try:
@@ -84,7 +85,7 @@ class MacroCompass:
                 prev = float(meta.get("chartPreviousClose", cur))
                 dxy_price = round(cur, 2)
                 dxy_chg = round(((cur - prev) / prev) * 100.0, 2) if prev > 0 else 0.0
-                is_live = True
+                dxy_live = True
         except Exception as e:
             logger.debug("DXY quote fetch fallback: %s", e)
 
@@ -97,9 +98,11 @@ class MacroCompass:
                 prev_y = float(meta.get("chartPreviousClose", cur_y))
                 us10y_val = round(cur_y, 3)
                 us10y_bps = round((cur_y - prev_y) * 100.0, 1)  # Basis points
-                is_live = True
+                us10y_live = True
         except Exception as e:
             logger.debug("US10Y quote fetch fallback: %s", e)
+
+        is_live = bool(dxy_live and us10y_live)
 
         # 3. Macro Concordance for Gold (-1.0 to +1.0)
         # Gold is inversely related to Dollar strength and 10Y real yields.
