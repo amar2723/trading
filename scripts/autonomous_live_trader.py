@@ -56,8 +56,10 @@ from src.confirmation_pipeline import evaluate_8_gates, check_h1_cta_momentum, c
 from src.strategies.bos_retest_fsm import BOSRetestFSM, resample_h1_to_h4
 from src.strategies.blueprint_strategies import BLUEPRINT_STRATEGIES
 from src.shadow_store import ShadowStore
+from src.signal_tracker import SignalTracker
 
 _SHADOW_STORE: ShadowStore | None = None
+_SIGNAL_TRACKER: SignalTracker | None = None
 
 
 def _get_shadow_store() -> ShadowStore | None:
@@ -68,6 +70,16 @@ def _get_shadow_store() -> ShadowStore | None:
         except Exception:
             _SHADOW_STORE = None
     return _SHADOW_STORE
+
+
+def _get_signal_tracker() -> SignalTracker | None:
+    global _SIGNAL_TRACKER
+    if _SIGNAL_TRACKER is None and os.environ.get("ENABLE_SIGNAL_TRACKER", "1") == "1":
+        try:
+            _SIGNAL_TRACKER = SignalTracker()
+        except Exception:
+            _SIGNAL_TRACKER = None
+    return _SIGNAL_TRACKER
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -1007,8 +1019,14 @@ def analyze_with_6_master_upgrades(
     # Phase 2 Risk Governor Review (with Trap-Hour Gate, Rollover/Weekend Shield, Vol-Targeting, & Live Spread)
     quote = active_broker.get_symbol_quote(current_price)
     resolved_mt5_symbol = str(df.attrs.get("mt5_symbol", "XAUUSD"))
+    live_mt5_equity = df.attrs.get("account_equity")
+    effective_live_equity = (
+        float(live_mt5_equity)
+        if (is_broker_spot and live_mt5_equity is not None and float(live_mt5_equity) > 0)
+        else active_broker.equity
+    )
     risk_approval = active_risk_gov.review_trade(
-        equity=active_broker.equity,
+        equity=effective_live_equity,
         risk_pips=risk_dist * 10.0,
         stop_dist_usd=risk_dist,
         entry_price=entry if action in ("BUY", "SELL") else None,
@@ -2079,6 +2097,22 @@ def process_scanner_cycle(
     # 1. Deduplicated per-closed-candle Octa Broker Tick & Legacy Audit Evaluation (F5)
     ticked_this_cycle = False
     closed_positions_processed: list[BrokerPosition] = []
+    tracked_transitions = []
+    tracker = _get_signal_tracker()
+    if tracker is not None:
+        try:
+            tracked_transitions = tracker.evaluate_bar(
+                bar_high=bar_high,
+                bar_low=bar_low,
+                bar_close=current_close,
+                bar_time_utc=candle_bar_time,
+            )
+            if tracked_transitions and send_notifications and token:
+                for tr in tracked_transitions:
+                    for cid in list(active_subs):
+                        robust_send_telegram(token, cid, tr.telegram_text)
+        except Exception as tr_err:
+            logger.debug("SignalTracker evaluate_bar note: %s", tr_err)
     if candle_bar_time != mgr.state.get("last_ticked_candle"):
         ticked_this_cycle = True
         brokers_to_tick = [active_broker]
@@ -2199,6 +2233,21 @@ def process_scanner_cycle(
                 exec_src = setup if is_live_actionable else ps
                 target_broker = active_broker if is_live_actionable else active_shadow_broker
                 card_title = "⚡ CONFIRMED LIVE SIGNAL" if is_live_actionable else "⚡ CONFIRMED SHADOW SIGNAL (PAPER DEMO)"
+                if tracker is not None and sig_id:
+                    try:
+                        tracker.register_signal(
+                            signal_id=sig_id,
+                            symbol=str(df.attrs.get("mt5_symbol", "XAUUSD")),
+                            direction=str(exec_src["action"]),
+                            strategy_name=str(exec_src.get("strategy", "")),
+                            entry=float(exec_src["entry"]),
+                            sl=float(exec_src["sl"]),
+                            tp1=float(exec_src["tp1"]),
+                            tp2=float(exec_src["tp2"]),
+                            opened_bar_time=candle_bar_time,
+                        )
+                    except Exception as reg_err:
+                        logger.debug("SignalTracker register_signal note: %s", reg_err)
                 if send_notifications and token:
                     card = format_card(setup, card_title)
                     for cid in list(active_subs):
@@ -2283,6 +2332,7 @@ def process_scanner_cycle(
         "is_shadow_actionable": is_shadow_actionable,
         "executed_pos": executed_pos,
         "closed_positions": closed_positions_processed,
+        "signal_transitions": [t.transition for t in tracked_transitions],
         "signal_id": sig_id,
         "setup": setup,
     }

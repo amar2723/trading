@@ -151,6 +151,53 @@ def calc_mt5_loss_per_lot_usd(
     return None
 
 
+def calc_mt5_volume_for_risk(
+    mt5_mod: Any,
+    symbol: str,
+    action: str,
+    entry_price: float,
+    sl_price: float,
+    risk_budget_usd: float,
+    *,
+    volume_min: float = 0.01,
+    volume_max: float = 100.0,
+    volume_step: float = 0.01,
+    estimated_cost_per_lot_usd: float = 0.0,
+) -> tuple[float, float | None]:
+    """
+    Verify and select the largest valid broker volume step whose stop-loss risk
+    (via `mt5.order_calc_profit` + estimated costs) does not exceed `risk_budget_usd`.
+
+    Returns `(volume, total_loss_usd)`. Returns `(0.0, None)` if MT5 cannot compute profit.
+    """
+    loss_1lot = calc_mt5_loss_per_lot_usd(mt5_mod, symbol, action, entry_price, sl_price)
+    if loss_1lot is None or risk_budget_usd <= 0 or volume_step <= 0:
+        return 0.0, None
+
+    total_per_lot = loss_1lot + max(0.0, float(estimated_cost_per_lot_usd))
+    if total_per_lot <= 0:
+        return 0.0, None
+
+    order_type = 0 if str(action).upper() == "BUY" else 1
+    est_steps = max(1, int(risk_budget_usd // (total_per_lot * volume_step)))
+    cand_vol = min(volume_max, round(est_steps * volume_step, 4))
+
+    while cand_vol >= volume_min - 1e-9:
+        vol_r = round(cand_vol, 2)
+        try:
+            pnl = mt5_mod.order_calc_profit(order_type, symbol, vol_r, float(entry_price), float(sl_price))
+        except Exception:
+            return 0.0, None
+        if pnl is None:
+            return 0.0, None
+        total_loss = abs(min(float(pnl), 0.0)) + (vol_r * max(0.0, float(estimated_cost_per_lot_usd)))
+        if total_loss <= risk_budget_usd + 1e-9:
+            return vol_r, round(total_loss, 4)
+        cand_vol = round(cand_vol - volume_step, 4)
+
+    return 0.0, round(volume_min * total_per_lot, 4)
+
+
 def compute_server_utc_offset(mt5_mod: Any, symbol: str, now_utc_ts: float) -> int:
     """Estimate MT5 broker server timezone offset in whole seconds relative to UTC."""
     if mt5_mod is None:

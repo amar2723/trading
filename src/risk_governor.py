@@ -303,6 +303,27 @@ class RiskGovernor:
         # Quantize down to the nearest broker volume_step
         calculated_lot = round(math.floor(raw_volume / self.volume_step) * self.volume_step, 2)
 
+        # Optional volume-step verification via mt5.order_calc_profit when MT5 is connected
+        if mt5 is not None and entry_price is not None and sl_price is not None and entry_price > 0 and sl_price > 0:
+            try:
+                from src.mt5_gateway import calc_mt5_volume_for_risk
+                step_vol, _ = calc_mt5_volume_for_risk(
+                    mt5,
+                    symbol,
+                    action,
+                    float(entry_price),
+                    float(sl_price),
+                    max_allowed_risk_usd,
+                    volume_min=self.min_volume,
+                    volume_max=100.0,
+                    volume_step=self.volume_step,
+                    estimated_cost_per_lot_usd=self.contract_size * friction_usd_per_oz,
+                )
+                if step_vol > 0:
+                    calculated_lot = step_vol
+            except Exception:
+                pass
+
         # Check if the calculated lot is below the broker's minimum volume
         if calculated_lot < self.min_volume:
             # Check the monetary risk of trading the broker minimum (0.01 lot)

@@ -8,12 +8,14 @@ import pytest
 from src.live_data import fetch_live_tick
 from src.mt5_gateway import (
     calc_mt5_loss_per_lot_usd,
+    calc_mt5_volume_for_risk,
     compute_server_utc_offset,
     discover_xauusd_symbol,
     get_mt5_account_and_symbol_spec,
 )
 from src.realtime.mt5_executor import ALERTS_ONLY_ERROR, MT5Executor
 from src.shadow_store import ShadowStore
+from src.signal_tracker import SignalTracker
 from src.strategies.blueprint_strategies import (
     BLUEPRINT_STRATEGIES,
     S04_EqualHighLowSweepStrategy,
@@ -235,3 +237,83 @@ def test_shadow_store_bars_and_decisions(tmp_path):
     assert decisions[0]["strategy_name"] == "S10_FVG_RETEST"
     summary = store.get_strategy_summary()
     assert summary[0]["confirmed_signals"] == 1
+
+
+def test_calc_mt5_volume_for_risk_steps():
+    class FakeMT5:
+        @staticmethod
+        def order_calc_profit(order_type, symbol, volume, price_open, price_close):
+            diff = (price_close - price_open) if order_type == 0 else (price_open - price_close)
+            return diff * 100.0 * volume
+
+    # Risk budget = $50.00 (1% of $5000), SL = $5.00 -> $500/lot -> max 0.10 lot
+    vol, total_loss = calc_mt5_volume_for_risk(
+        FakeMT5, "XAUUSD.m", "BUY", 2650.0, 2645.0, risk_budget_usd=50.0
+    )
+    assert vol == pytest.approx(0.10)
+    assert total_loss == pytest.approx(50.0)
+
+    # Undercapitalized ($3.00 budget vs $5.00/0.01 lot) -> 0.0 (never bumps to min_lot)
+    vol_low, _ = calc_mt5_volume_for_risk(
+        FakeMT5, "XAUUSD.m", "BUY", 2650.0, 2645.0, risk_budget_usd=3.0
+    )
+    assert vol_low == 0.0
+
+
+def test_signal_tracker_lifecycle_and_dedup(tmp_path):
+    db_path = tmp_path / "tracker_test.db"
+    tracker = SignalTracker(db_path=db_path)
+
+    assert tracker.register_signal(
+        signal_id="SIG-001",
+        symbol="XAUUSD.m",
+        direction="BUY",
+        strategy_name="S10_FVG_RETEST",
+        entry=2650.0,
+        sl=2645.0,
+        tp1=2655.0,
+        tp2=2660.0,
+        opened_bar_time="2026-12-08 08:00:00",
+    )
+
+    # Bar 1: activates entry and reaches TP1
+    tr1 = tracker.evaluate_bar(
+        bar_high=2655.5, bar_low=2649.8, bar_close=2655.2, bar_time_utc="2026-12-08 08:05:00"
+    )
+    assert [t.transition for t in tr1] == ["ENTRY_ACTIVE", "TP1_REACHED"]
+    assert "ALERT ONLY" in tr1[0].telegram_text
+
+    # Same bar re-evaluated after restart -> deduplicated (no duplicate messages)
+    tracker_restarted = SignalTracker(db_path=db_path)
+    tr_dup = tracker_restarted.evaluate_bar(
+        bar_high=2655.5, bar_low=2649.8, bar_close=2655.2, bar_time_utc="2026-12-08 08:05:00"
+    )
+    assert tr_dup == []
+
+    # Bar 2: hits TP2 -> closes tracking
+    tr2 = tracker_restarted.evaluate_bar(
+        bar_high=2660.5, bar_low=2654.0, bar_close=2660.2, bar_time_utc="2026-12-08 08:10:00"
+    )
+    assert [t.transition for t in tr2] == ["TP2_REACHED"]
+    assert tracker_restarted.get_active_signals() == []
+
+    # Expiry check for unactivated signal
+    tracker_restarted.register_signal(
+        signal_id="SIG-EXP",
+        symbol="XAUUSD.m",
+        direction="SELL",
+        strategy_name="S04_EQUAL_HIGH_LOW_SWEEP",
+        entry=2670.0,
+        sl=2675.0,
+        tp1=2665.0,
+        tp2=2660.0,
+        opened_bar_time="2026-12-08 08:10:00",
+        expires_after_bars=2,
+    )
+    assert tracker_restarted.evaluate_bar(
+        bar_high=2668.0, bar_low=2665.0, bar_close=2666.0, bar_time_utc="2026-12-08 08:15:00"
+    ) == []
+    tr_exp = tracker_restarted.evaluate_bar(
+        bar_high=2668.0, bar_low=2665.0, bar_close=2666.0, bar_time_utc="2026-12-08 08:20:00"
+    )
+    assert [t.transition for t in tr_exp] == ["EXPIRED"]
