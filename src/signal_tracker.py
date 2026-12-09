@@ -191,6 +191,7 @@ class SignalTracker:
             "STOP_CONDITION_REACHED": "🛑",
             "EXPIRED": "⌛",
             "TIME_EXIT_CONDITION": "⏱️",
+            "INVALIDATED": "🚫",
         }.get(transition, "📌")
         return (
             f"{icon} *{row['symbol']} | {row['direction']} | {label}*\n"
@@ -201,6 +202,64 @@ class SignalTracker:
             "• *Status:* `ALERT ONLY — no order placed`"
         )
 
+    @staticmethod
+    def _parse_utc_ts(ts_str: str) -> datetime | None:
+        raw = str(ts_str or "").strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    def invalidate_signal(
+        self,
+        *,
+        signal_id: str,
+        trigger_price: float,
+        bar_time_utc: str,
+        reason: str = "Structure invalidated",
+    ) -> SignalTransition | None:
+        """Invalidate an open signal before target/stop and return deduplicated alert."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM tracked_signals
+                WHERE signal_id = ? AND state IN ('CONFIRMED', 'ENTRY_ACTIVE', 'TP1_REACHED')
+                """,
+                (str(signal_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            tr = self._record_transition_if_new(conn, row, "INVALIDATED", trigger_price, bar_time_utc)
+            conn.execute(
+                """
+                UPDATE tracked_signals
+                SET state = 'INVALIDATED', last_bar_time = ?, closed_at_utc = ?
+                WHERE signal_id = ?
+                """,
+                (str(bar_time_utc), now_iso, str(signal_id)),
+            )
+            conn.commit()
+            if tr is not None:
+                return SignalTransition(
+                    signal_id=tr.signal_id,
+                    symbol=tr.symbol,
+                    direction=tr.direction,
+                    strategy_name=tr.strategy_name,
+                    transition=tr.transition,
+                    trigger_price=tr.trigger_price,
+                    entry=tr.entry,
+                    sl=tr.sl,
+                    tp1=tr.tp1,
+                    tp2=tr.tp2,
+                    bar_time_utc=tr.bar_time_utc,
+                    telegram_text=f"{tr.telegram_text}\n• *Reason:* {reason}",
+                )
+        return None
+
     def evaluate_bar(
         self,
         *,
@@ -210,15 +269,22 @@ class SignalTracker:
         bar_time_utc: str,
         bid: float | None = None,
         ask: float | None = None,
+        spread_usd: float = 0.0,
     ) -> list[SignalTransition]:
         """
         Evaluate all open tracked signals against the latest closed bar and quote.
+        Skips any historical candle at or before `opened_bar_time` / `last_bar_time`.
         Returns deduplicated `SignalTransition` alerts to send via Telegram.
         """
         transitions: list[SignalTransition] = []
         now_iso = datetime.now(timezone.utc).isoformat()
+        eff_spread = max(0.0, float(spread_usd or 0.0))
+        bar_dt = self._parse_utc_ts(bar_time_utc)
+
         exec_long_exit = float(bid) if (bid is not None and bid > 0) else float(bar_close)
-        exec_short_exit = float(ask) if (ask is not None and ask > 0) else float(bar_close)
+        exec_short_exit = float(ask) if (ask is not None and ask > 0) else float(bar_close) + eff_spread
+        ask_low = float(bar_low) + eff_spread
+        ask_high = float(bar_high) + eff_spread
 
         with self._connect() as conn:
             active_rows = conn.execute(
@@ -230,6 +296,17 @@ class SignalTracker:
 
             for row in active_rows:
                 if str(row["last_bar_time"]) == str(bar_time_utc):
+                    continue
+                opened_dt = self._parse_utc_ts(row["opened_bar_time"])
+                last_dt = self._parse_utc_ts(row["last_bar_time"])
+                if bar_dt is not None and opened_dt is not None and bar_dt <= opened_dt:
+                    continue
+                if bar_dt is not None and last_dt is not None and bar_dt <= last_dt:
+                    continue
+                if bar_dt is None and (
+                    str(bar_time_utc) <= str(row["opened_bar_time"])
+                    or str(bar_time_utc) <= str(row["last_bar_time"])
+                ):
                     continue
 
                 sid = row["signal_id"]
@@ -246,9 +323,15 @@ class SignalTracker:
                 closed_at = None
 
                 if state == "CONFIRMED":
-                    entry_touched = (bar_low <= entry <= bar_high) or (
-                        direction == "BUY" and (ask or bar_close) <= entry
-                    ) or (direction == "SELL" and (bid or bar_close) >= entry)
+                    if direction == "BUY":
+                        entry_touched = (ask_low <= entry <= ask_high) or (
+                            ask is not None and ask > 0 and float(ask) <= entry
+                        )
+                    else:
+                        entry_touched = (bar_low <= entry <= bar_high) or (
+                            bid is not None and bid > 0 and float(bid) >= entry
+                        )
+
                     if entry_touched:
                         new_state = "ENTRY_ACTIVE"
                         tr = self._record_transition_if_new(conn, row, "ENTRY_ACTIVE", entry, bar_time_utc)
@@ -263,13 +346,13 @@ class SignalTracker:
 
                 if new_state in ("ENTRY_ACTIVE", "TP1_REACHED"):
                     stop_hit = (bar_low <= sl or exec_long_exit <= sl) if direction == "BUY" else (
-                        bar_high >= sl or exec_short_exit >= sl
+                        ask_high >= sl or exec_short_exit >= sl
                     )
                     tp2_hit = (bar_high >= tp2 or exec_long_exit >= tp2) if direction == "BUY" else (
-                        bar_low <= tp2 or exec_short_exit <= tp2
+                        ask_low <= tp2 or exec_short_exit <= tp2
                     )
                     tp1_hit = (bar_high >= tp1 or exec_long_exit >= tp1) if direction == "BUY" else (
-                        bar_low <= tp1 or exec_short_exit <= tp1
+                        ask_low <= tp1 or exec_short_exit <= tp1
                     )
 
                     # Conservative stop-first priority if both stop and target occur inside one bar

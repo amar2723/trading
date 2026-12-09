@@ -64,8 +64,10 @@ class RiskGovernor:
         max_daily_losses_R: float = 2.0,   # Hard circuit breaker at 2R loss
         contract_size: float = 100.0,      # 100 oz per 1.00 lot for XAUUSD
         min_volume: float = 0.01,          # Minimum broker volume
+        max_volume: float = 100.0,         # Maximum broker volume
         volume_step: float = 0.01,         # Broker volume step
         round_trip_slippage_usd: float = 0.10,  # $0.05 entry + $0.05 exit slippage per oz
+        commission_per_lot_usd: float = 0.0,    # Round-trip commission per 1.00 lot
         news_filter: Any | None = None,    # Optional NewsCalendarFilter instance
         atr_benchmark: float = 3.50,       # Baseline ATR for volatility targeting
         consecutive_loss_limit: int = 3,   # Cooldown trip limit
@@ -77,8 +79,10 @@ class RiskGovernor:
         self.max_daily_losses_R = max_daily_losses_R
         self.contract_size = contract_size
         self.min_volume = min_volume
+        self.max_volume = max_volume
         self.volume_step = volume_step
         self.round_trip_slippage_usd = round_trip_slippage_usd
+        self.commission_per_lot_usd = commission_per_lot_usd
         self.news_filter = news_filter
         self.atr_benchmark = atr_benchmark
         self.consecutive_loss_limit = consecutive_loss_limit
@@ -123,7 +127,18 @@ class RiskGovernor:
         strategy_risk_scale: float = 1.0,
         symbol: str = "XAUUSD",
         action: str = "BUY",
+        require_mt5_sizing: bool = False,
+        max_volume: float | None = None,
     ) -> RiskApproval:
+        # Check -3: Fail-closed invalid/stale equity guard
+        if equity is None or not math.isfinite(float(equity)) or float(equity) <= 0.0:
+            return RiskApproval(
+                approved=False,
+                lot_size=0.0,
+                risk_usd=0.0,
+                risk_pct=0.0,
+                veto_reason="VETO: INVALID_ACCOUNT_EQUITY (equity must be finite and > 0).",
+            )
         # Check -2: Economic News Calendar Blackout Gate
         if self.news_filter is not None:
             n_status = self.news_filter.get_news_status(current_dt=utc_dt)
@@ -252,7 +267,7 @@ class RiskGovernor:
             friction_usd_per_oz = spread_usd_per_oz + self.round_trip_slippage_usd
 
         # Total monetary loss per 1.00 standard lot (100 oz) if stop loss is hit
-        loss_per_lot_usd = self.contract_size * (dist_usd + friction_usd_per_oz)
+        loss_per_lot_usd = (self.contract_size * (dist_usd + friction_usd_per_oz)) + self.commission_per_lot_usd
 
         # Optional MT5 broker verification when connected
         if mt5 is not None:
@@ -266,7 +281,7 @@ class RiskGovernor:
                 )
                 broker_loss = calc_mt5_loss_per_lot_usd(mt5, symbol, action, eff_entry, eff_sl)
                 if broker_loss is not None and broker_loss > 0:
-                    loss_per_lot_usd = broker_loss + (self.contract_size * friction_usd_per_oz)
+                    loss_per_lot_usd = broker_loss + (self.contract_size * friction_usd_per_oz) + self.commission_per_lot_usd
             except Exception:
                 pass
 
@@ -301,10 +316,49 @@ class RiskGovernor:
         raw_volume = max_allowed_risk_usd / loss_per_lot_usd
 
         # Quantize down to the nearest broker volume_step
-        calculated_lot = round(math.floor(raw_volume / self.volume_step) * self.volume_step, 2)
+        eff_max_vol = float(max_volume) if max_volume is not None else float(self.max_volume)
+        calculated_lot = min(eff_max_vol, round(math.floor(raw_volume / self.volume_step) * self.volume_step, 2))
 
         # Optional volume-step verification via mt5.order_calc_profit when MT5 is connected
-        if mt5 is not None and entry_price is not None and sl_price is not None and entry_price > 0 and sl_price > 0:
+        if require_mt5_sizing:
+            if mt5 is None or entry_price is None or sl_price is None or entry_price <= 0 or sl_price <= 0:
+                return RiskApproval(
+                    approved=False,
+                    lot_size=0.0,
+                    risk_usd=0.0,
+                    risk_pct=0.0,
+                    veto_reason="VETO: MT5_SIZING_UNAVAILABLE (live MT5 sizing required but MT5/prices missing).",
+                    k_vol=k_vol,
+                    conviction_factor=conviction_factor,
+                    effective_risk_pct=effective_risk_pct,
+                )
+            from src.mt5_gateway import calc_mt5_volume_for_risk
+            step_vol, est_loss = calc_mt5_volume_for_risk(
+                mt5,
+                symbol,
+                action,
+                float(entry_price),
+                float(sl_price),
+                max_allowed_risk_usd,
+                volume_min=self.min_volume,
+                volume_max=eff_max_vol,
+                volume_step=self.volume_step,
+                estimated_cost_per_lot_usd=self.contract_size * friction_usd_per_oz,
+                commission_per_lot_usd=self.commission_per_lot_usd,
+            )
+            if est_loss is None:
+                return RiskApproval(
+                    approved=False,
+                    lot_size=0.0,
+                    risk_usd=0.0,
+                    risk_pct=0.0,
+                    veto_reason="VETO: MT5_SIZING_ERROR (mt5.order_calc_profit failed or returned None).",
+                    k_vol=k_vol,
+                    conviction_factor=conviction_factor,
+                    effective_risk_pct=effective_risk_pct,
+                )
+            calculated_lot = step_vol
+        elif mt5 is not None and entry_price is not None and sl_price is not None and entry_price > 0 and sl_price > 0:
             try:
                 from src.mt5_gateway import calc_mt5_volume_for_risk
                 step_vol, _ = calc_mt5_volume_for_risk(
@@ -315,9 +369,10 @@ class RiskGovernor:
                     float(sl_price),
                     max_allowed_risk_usd,
                     volume_min=self.min_volume,
-                    volume_max=100.0,
+                    volume_max=eff_max_vol,
                     volume_step=self.volume_step,
                     estimated_cost_per_lot_usd=self.contract_size * friction_usd_per_oz,
+                    commission_per_lot_usd=self.commission_per_lot_usd,
                 )
                 if step_vol > 0:
                     calculated_lot = step_vol
